@@ -7,7 +7,7 @@ WindowsのCPU-Zのような使い方を目指しています。
 - ライセンス：MIT
 - 使っているもの：Python 3 + PySide6
 
-## 今できること（Ver.0.5.2／第5段階）
+## 今できること（Ver.0.5.3／第5段階）
 
 | タブ | 表示する内容 |
 |---|---|
@@ -41,7 +41,7 @@ WindowsのCPU-Zのような使い方を目指しています。
 ## インストール（DEBパッケージ／Ubuntu 25.04以降）
 
 ```bash
-sudo apt install ./kumimado_0.5.2_all.deb
+sudo apt install ./kumimado_0.5.3_all.deb
 ```
 
 アプリ一覧に「くみ窓」が出ます。SSDの健康状態を見るには smartmontools も入れてください（`sudo apt install smartmontools`）。

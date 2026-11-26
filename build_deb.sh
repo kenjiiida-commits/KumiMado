@@ -37,6 +37,8 @@ Exec=kumimado
 Icon=kumimado
 Terminal=false
 Categories=System;Monitor;
+StartupWMClass=kumimado
+StartupNotify=true
 Keywords=CPU;GPU;メモリ;温度;自作PC;
 EOF
 

@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPointF, QProcess, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QMessageBox, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
     QAbstractItemView, QLabel, QLineEdit, QProgressBar, QPushButton, QTableWidget,
@@ -28,7 +28,7 @@ import report
 import sysinfo
 
 APP_NAME = "くみ窓"
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.5.3"
 LABEL_WIDTH = 160
 
 STYLE = """
@@ -1103,9 +1103,24 @@ class MainWindow(QWidget):
             current.refresh()
 
 
+def app_icon():
+    """アイコン：インストール済みならテーマから、ソースから動かすときは packaging フォルダから"""
+    icon = QIcon.fromTheme("kumimado")
+    if icon.isNull():
+        for path in (Path(__file__).resolve().parent / "packaging" / "kumimado.svg",
+                     Path("/usr/share/icons/hicolor/scalable/apps/kumimado.svg")):
+            if path.exists():
+                return QIcon(str(path))
+    return icon
+
+
 def main():
-    app = QApplication(sys.argv)
-    app.setApplicationName(APP_NAME)
+    # ランチャー（Dock）が、メニューの「くみ窓」と同じアプリだと分かるように、
+    # 窓の名前を kumimado（kumimado.desktop と同じ）にしておく
+    app = QApplication(["kumimado"] + sys.argv[1:])
+    app.setApplicationName("kumimado")
+    app.setDesktopFileName("kumimado")
+    app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
     font = QFont()
     font.setFamilies(["Noto Sans CJK JP", "Noto Sans JP", "IPAGothic", "sans-serif"])
