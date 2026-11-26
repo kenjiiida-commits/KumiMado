@@ -667,6 +667,8 @@ _LABELS = {
     "composite": "SSD温度",
     "package id 0": "CPU全体の温度",
     "systin": "マザーボード温度（SYSTIN）",
+    "tsi0_temp": "CPU温度（マザーボード経由）",
+    "peci agent 0": "CPU温度（マザーボード経由）",
     "cputin": "CPUソケット付近の温度（CPUTIN）",
     "cpu_fan": "CPUファン",
     "chassis_fan1": "ケースファン1",
@@ -736,6 +738,15 @@ def _nice_label(raw, fallback):
     return raw
 
 
+def _is_detail_temp(group, label, celsius):
+    """マザーボードのチップの、ふだんは見なくていい温度か
+    （何もつながっていない端子・使われていない項目は、でたらめな値になることがある）"""
+    if not group.startswith("マザーボード"):
+        return False
+    low = label.lower()
+    return (celsius == 0 or low.startswith(("auxtin", "pch_")) or "calibration" in low)
+
+
 def sensors():
     """今のセンサーの値を全部読む。
     [{'id', 'group', 'label', 'kind', 'value', 'unit'}, ...]"""
@@ -766,7 +777,8 @@ def sensors():
             celsius = value / 1000
             if -40 < celsius < 150:
                 result.append({"id": str(f), "group": group, "label": label,
-                               "kind": "temp", "value": celsius, "unit": "℃"})
+                               "kind": "temp", "value": celsius, "unit": "℃",
+                               "detail": _is_detail_temp(group, label, celsius)})
 
         for f in sorted(hw.glob("fan*_input"), key=lambda p: int(re.sub(r"\D", "", p.name) or 0)):
             value = _read_int(f)
@@ -775,13 +787,13 @@ def sensors():
             num = f.name.split("_")[0][3:]
             label = _nice_label(_read(hw / f"fan{num}_label"), f"ファン{num}")
             result.append({"id": str(f), "group": group, "label": label,
-                           "kind": "fan", "value": float(value), "unit": "rpm"})
+                           "kind": "fan", "value": float(value), "unit": "rpm", "detail": False})
 
         for kind in ("power1_average", "power1_input"):
             value = _read_int(hw / kind)
             if value is not None:
                 result.append({"id": str(hw / kind), "group": group, "label": "消費電力",
-                               "kind": "power", "value": value / 1_000_000, "unit": "W"})
+                               "kind": "power", "value": value / 1_000_000, "unit": "W", "detail": False})
                 break
     return result
 

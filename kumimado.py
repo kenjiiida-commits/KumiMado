@@ -28,7 +28,7 @@ import report
 import sysinfo
 
 APP_NAME = "くみ窓"
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.5.2"
 LABEL_WIDTH = 160
 
 STYLE = """
@@ -665,9 +665,16 @@ class SensorTab(QWidget):
         self.tree.itemSelectionChanged.connect(self.on_select)
         layout.addWidget(self.tree, 1)
 
-        self.show_zero = QCheckBox("止まっている（0 rpm の）ファンも表示する")
+        checks = QHBoxLayout()
+        self.show_zero = QCheckBox("止まっている（0 rpm の）ファンも表示")
         self.show_zero.toggled.connect(self.rebuild)
-        layout.addWidget(self.show_zero)
+        checks.addWidget(self.show_zero)
+        self.show_detail = QCheckBox("マザーボードの細かい温度（AUXTINなど）も表示")
+        self.show_detail.setToolTip("何もつながっていない端子の値も出るので、実際の温度ではないことがあります")
+        self.show_detail.toggled.connect(self.rebuild)
+        checks.addWidget(self.show_detail)
+        checks.addStretch(1)
+        layout.addLayout(checks)
 
         self.graph = HistoryGraph()
         layout.addWidget(self.graph)
@@ -693,7 +700,8 @@ class SensorTab(QWidget):
 
     def visible_sensors(self):
         return [s for s in self.latest
-                if self.show_zero.isChecked() or not (s["kind"] == "fan" and s["value"] == 0)]
+                if (self.show_zero.isChecked() or not (s["kind"] == "fan" and s["value"] == 0))
+                and (self.show_detail.isChecked() or not s.get("detail"))]
 
     def rebuild(self):
         """表を作り直す"""
@@ -752,8 +760,9 @@ class SensorTab(QWidget):
             item.setText(1, sysinfo.format_sensor(kind, s["value"]))
             item.setText(2, sysinfo.format_sensor(kind, self.lowest[sid]))
             item.setText(3, sysinfo.format_sensor(kind, self.highest[sid]))
-            hot = kind == "temp" and s["value"] >= 80
-            warm = kind == "temp" and s["value"] >= 70
+            trusted = kind == "temp" and not s.get("detail")
+            hot = trusted and s["value"] >= 80
+            warm = trusted and s["value"] >= 70
             item.setForeground(1, QColor("#d64545") if hot else QColor("#c27c0e") if warm
                                else QColor("#102a43"))
         self.update_graph()
