@@ -28,7 +28,7 @@ import report
 import sysinfo
 
 APP_NAME = "くみ窓"
-APP_VERSION = "0.5.4"
+APP_VERSION = "0.6.0"
 LABEL_WIDTH = 160
 
 STYLE = """
@@ -102,6 +102,98 @@ def usage_bar():
 
 
 # ------------------------------------------------------------
+# くみ窓オリジナルのCPUマーク（メーカーのロゴは使わない）
+# ------------------------------------------------------------
+
+import re as _re
+
+# シリーズの格ごとの色（メーカーの色ではなく、くみ窓が決めた色）
+_TIER_COLORS = {
+    "3": ("#2a9d8f", "#d8f3ef"),
+    "5": ("#3a6ea5", "#dceaf7"),
+    "7": ("#7b4fb5", "#ece3f8"),
+    "9": ("#c8892b", "#fbeedb"),
+}
+
+
+def cpu_tier(name):
+    """CPU名からシリーズの格（3/5/7/9）を取り出す。分からなければ None。"""
+    for pattern in (r"\bRyzen\s+(?:AI\s+)?(\d)\b", r"\bCore\s*(?:\(TM\)\s*)?i(\d)\b",
+                    r"\bCore\s*(?:\(TM\)\s*)?Ultra\s+(\d)\b", r"\bCore\s+(\d)\b"):
+        m = _re.search(pattern, name, _re.IGNORECASE)
+        if m and m.group(1) in _TIER_COLORS:
+            return m.group(1)
+    return None
+
+
+class CpuBadge(QWidget):
+    """CPUチップの絵に、格とコア数を書いたマーク"""
+
+    def __init__(self, name, cores, threads):
+        super().__init__()
+        self.setFixedSize(132, 132)
+        self.tier = cpu_tier(name)
+        self.cores = cores
+        self.threads = threads
+        self.x3d = "X3D" in name.upper()
+        self.setToolTip("くみ窓オリジナルのマークです（数字はシリーズの格：3・5・7・9）")
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        dark, light = _TIER_COLORS.get(self.tier, ("#52606d", "#e4e7eb"))
+        dark, light = QColor(dark), QColor(light)
+
+        # 足（ピン）
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#9aa5b1"))
+        for i in range(5):
+            o = 28 + i * 17
+            for rect in ((o, 4, 8, 14), (o, 114, 8, 14), (4, o, 14, 8), (114, o, 14, 8)):
+                p.drawRoundedRect(QRectF(*rect), 2, 2)
+
+        # 本体
+        body = QRectF(16, 16, 100, 100)
+        p.setBrush(dark)
+        p.drawRoundedRect(body, 12, 12)
+        p.setBrush(light)
+        inner = body.adjusted(8, 8, -8, -8)
+        p.drawRoundedRect(inner, 8, 8)
+
+        # 格の数字
+        p.setPen(dark)
+        big = QFont(self.font())
+        big.setPointSize(30 if self.tier else 18)
+        big.setBold(True)
+        p.setFont(big)
+        p.drawText(QRectF(inner.left(), inner.top() + 2, inner.width(), 48),
+                   Qt.AlignCenter, self.tier or "CPU")
+
+        # コア数・スレッド数
+        small = QFont(self.font())
+        small.setPointSize(9)
+        small.setBold(True)
+        p.setFont(small)
+        p.drawText(QRectF(inner.left(), inner.top() + 50, inner.width(), 18),
+                   Qt.AlignCenter, f"{self.cores}コア")
+        p.drawText(QRectF(inner.left(), inner.top() + 66, inner.width(), 18),
+                   Qt.AlignCenter, f"{self.threads}スレッド")
+
+        # 3D V-Cache 付きなら、右上に小さな札
+        if self.x3d:
+            tag = QRectF(78, 10, 46, 20)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#d64545"))
+            p.drawRoundedRect(tag, 6, 6)
+            p.setPen(QColor("white"))
+            tiny = QFont(self.font())
+            tiny.setPointSize(8)
+            tiny.setBold(True)
+            p.setFont(tiny)
+            p.drawText(tag, Qt.AlignCenter, "X3D")
+
+
+# ------------------------------------------------------------
 # CPU タブ
 # ------------------------------------------------------------
 
@@ -115,7 +207,13 @@ class CpuTab(QWidget):
             ("fms", "識別番号"), ("microcode", "マイクロコード"),
             ("cores", "コア数"), ("threads", "スレッド数"),
         ])
-        layout.addWidget(self.proc)
+        top = QHBoxLayout()
+        top.addWidget(self.proc, 1)
+        static = sysinfo.cpu_static()
+        num = lambda text: _re.sub(r"\D", "", text) or "?"
+        self.badge = CpuBadge(static["name"], num(static["cores"]), num(static["threads"]))
+        top.addWidget(self.badge, 0, Qt.AlignTop)
+        layout.addLayout(top)
 
         self.clock = InfoGroup("クロック（1秒ごとに更新）", [
             ("avg", "今の速さ（平均）"), ("top", "今の速さ（最速コア）"),
