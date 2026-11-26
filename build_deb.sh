@@ -68,6 +68,7 @@ EOF
 
 install -m 644 LICENSE "$BUILD/usr/share/doc/$NAME/copyright"
 
+# ※ App Center は control の日本語を文字化けさせるので、ここは英語（ASCII）で書く
 SIZE=$(du -sk "$BUILD/usr" | cut -f1)
 cat > "$BUILD/DEBIAN/control" <<EOF
 Package: $NAME
@@ -80,9 +81,10 @@ Depends: python3, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pysi
 Recommends: smartmontools
 Maintainer: 飯田顕治 <kenjiiida-commits@users.noreply.github.com>
 Homepage: https://github.com/kenjiiida-commits/KumiMado
-Description: パソコンの中身を日本語で見るソフト（CPU-Z風）
- CPU・マザーボード・メモリ・GPU・ストレージ・センサーの情報を日本語で表示します。
- CPU一覧（相性チェック・価格リンク付き）や、レポートの書き出しもできます。
+Description: Japanese hardware information viewer for Ubuntu (like CPU-Z)
+ KumiMado shows CPU, motherboard, memory, GPU, storage and sensor
+ information in Japanese. It also has a CPU list with socket compatibility
+ check and price links, drive health (SMART) and report export.
 EOF
 
 fakeroot dpkg-deb --build --root-owner-group "$BUILD" "build/${NAME}_${VERSION}_all.deb" 2>/dev/null \

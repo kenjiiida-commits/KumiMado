@@ -28,7 +28,7 @@ import report
 import sysinfo
 
 APP_NAME = "くみ窓"
-APP_VERSION = "0.5.3"
+APP_VERSION = "0.5.4"
 LABEL_WIDTH = 160
 
 STYLE = """
