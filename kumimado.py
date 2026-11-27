@@ -10,14 +10,16 @@ import threading
 
 from collections import deque
 
+import csv
 import json
+import shutil
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPointF, QProcess, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPointF, QProcess, QRectF, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QMessageBox, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
+    QApplication, QFileDialog, QInputDialog, QMenu, QMessageBox, QSpinBox, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
     QAbstractItemView, QLabel, QLineEdit, QProgressBar, QPushButton, QTableWidget,
     QTableWidgetItem, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -28,7 +30,7 @@ import report
 import sysinfo
 
 APP_NAME = "くみ窓"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 LABEL_WIDTH = 160
 
 STYLE = """
@@ -374,7 +376,25 @@ class MemoryTab(QWidget):
         ])
         layout.addWidget(self.swap)
 
-        slots = QGroupBox("スロットごとの情報（挿さっているメモリ）")
+        inner = QTabWidget()
+
+        # メモリを多く使っているソフト
+        top_page = QWidget()
+        top_layout = QVBoxLayout(top_page)
+        self.top_tree = QTreeWidget()
+        self.top_tree.setHeaderLabels(["順位", "ソフト", "メモリ", "GPU用（共有）", "合計"])
+        self.top_tree.setRootIsDecorated(False)
+        self.top_tree.header().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.top_tree.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.top_tree.header().setStretchLastSection(False)
+        self.top_tree.setMinimumHeight(150)
+        top_layout.addWidget(self.top_tree)
+        top_layout.addWidget(note_label(
+            "※ 2秒ごとに更新。同じ名前のソフトはまとめて数えます。「GPU用（共有）」は、"
+            "内蔵GPUで動かすLLMなどがメインメモリから借りている分です。合計は目安です。"))
+        inner.addTab(top_page, "メモリを使っているソフト")
+
+        slots = QWidget()
         slots_layout = QVBoxLayout(slots)
         row = QHBoxLayout()
         self.slot_msg = note_label("メモリの規格（DDR5など）・速度・メーカーは、管理者権限がないと読めません。")
@@ -390,7 +410,10 @@ class MemoryTab(QWidget):
         self.slot_tree.setMinimumHeight(120)
         self.slot_tree.hide()
         slots_layout.addWidget(self.slot_tree)
-        layout.addWidget(slots)
+        inner.addTab(slots, "スロット（挿さっているメモリ）")
+        self.inner = inner
+        layout.addWidget(inner, 1)
+        self._tick = 0
 
         explain = QLabel("※ 表示される合計は、内蔵GPUやシステムが先に確保した分を除いた量なので、"
                          "挿したメモリより少し少なく見えます。")
@@ -422,6 +445,7 @@ class MemoryTab(QWidget):
             else:
                 QTreeWidgetItem(self.slot_tree, [name, "空き", "", "", "", "", ""])
         self.slot_tree.show()
+        self.inner.setCurrentIndex(1)
         text = f"スロット {len(slots)} 本のうち {len(used)} 本に挿さっています。"
         if mem.get("max_capacity"):
             text += f"このマザーボードは最大 {mem['max_capacity']} まで載せられます。"
@@ -434,7 +458,21 @@ class MemoryTab(QWidget):
         self.slot_msg.setText(text)
         self.slot_button.setText("読み直す")
 
+    def refresh_top(self):
+        gb = lambda kb: f"{kb / 1024 / 1024:.1f} GB" if kb >= 1024 * 1024 else f"{kb / 1024:.0f} MB"
+        self.top_tree.clear()
+        for rank, g in enumerate(sysinfo.top_memory(5), start=1):
+            name = g["name"] + (f"（{g['procs']}個）" if g["procs"] > 1 else "")
+            item = QTreeWidgetItem(self.top_tree, [str(rank), name, gb(g["ram_kb"]),
+                                                   gb(g["gpu_kb"]) if g["gpu_kb"] else "―",
+                                                   gb(g["total_kb"])])
+            for col in (0, 2, 3, 4):
+                item.setTextAlignment(col, Qt.AlignRight | Qt.AlignVCenter)
+
     def refresh(self):
+        self._tick += 1
+        if self._tick % 2 == 1:
+            self.refresh_top()
         m = sysinfo.memory_info()
         gb = sysinfo.format_gb
         self.mem.set("total", gb(m["total"]))
@@ -742,9 +780,15 @@ class HistoryGraph(QWidget):
 
 
 class SensorTab(QWidget):
+    NOTIFY_KINDS = [("cpu", "CPU", 85), ("gpu", "GPU", 85), ("ssd", "SSD", 70)]
+    LOG_INTERVALS = [2, 5, 10, 30, 60]
+
     def __init__(self):
         super().__init__()
         layout = QVBoxLayout(self)
+        self.settings = QSettings("kumimado", "kumimado")
+        self.names = self._load_json("sensors/names", {})     # 名札 → 自分で付けた名前
+        self.hidden = set(self._load_json("sensors/hidden", []))
         self.history = {}   # センサーID → deque（直近の値）
         self.lowest = {}
         self.highest = {}
@@ -752,6 +796,11 @@ class SensorTab(QWidget):
         self.groups = {}    # 機器名 → 表の親の行
         self.latest = []
         self.selected_id = None
+        self.last_notified = {}   # 名札 → 最後に通知した時刻
+        self.log_file = None
+        self.log_columns = []
+        self.log_tick = 0
+        self.log_cpu = sysinfo.cpu_usage_sample()
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["センサー", "今", "最低", "最高"])
@@ -759,23 +808,30 @@ class SensorTab(QWidget):
         self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         for col in (1, 2, 3):
             self.tree.header().setSectionResizeMode(col, QHeaderView.ResizeToContents)
-        self.tree.setMinimumHeight(230)
+        self.tree.setMinimumHeight(200)
+        self.tree.setToolTip("右クリック（またはダブルクリック）で、名前を変えたり隠したりできます")
         self.tree.itemSelectionChanged.connect(self.on_select)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.show_menu)
+        self.tree.itemDoubleClicked.connect(lambda item, _col: self.rename(item))
         layout.addWidget(self.tree, 1)
 
         checks = QHBoxLayout()
         self.show_zero = QCheckBox("止まっている（0 rpm の）ファンも表示")
         self.show_zero.toggled.connect(self.rebuild)
         checks.addWidget(self.show_zero)
-        self.show_detail = QCheckBox("マザーボードの細かい温度（AUXTINなど）も表示")
-        self.show_detail.setToolTip("何もつながっていない端子の値も出るので、実際の温度ではないことがあります")
+        self.show_detail = QCheckBox("細かい項目・隠した項目も表示")
+        self.show_detail.setToolTip("AUXTINなど何もつながっていない端子の値や、自分で隠した項目も表示します")
         self.show_detail.toggled.connect(self.rebuild)
         checks.addWidget(self.show_detail)
         checks.addStretch(1)
         layout.addLayout(checks)
 
-        self.graph = HistoryGraph()
-        layout.addWidget(self.graph)
+        self.alert_label = QLabel()
+        self.alert_label.setWordWrap(True)
+        self.alert_label.setStyleSheet("color: #d64545; font-weight: bold;")
+        self.alert_label.hide()
+        layout.addWidget(self.alert_label)
 
         self.fan_note = note_label(
             "※ ファンの回転数が出ていません。マザーボードのセンサー用ドライバが読み込まれていない"
@@ -784,22 +840,265 @@ class SensorTab(QWidget):
         layout.addWidget(self.fan_note)
         self.fan_note.hide()
 
+        # 下の段：グラフ・通知・記録
+        self.bottom = QTabWidget()
+        self.graph = HistoryGraph()
+        self.bottom.addTab(self.graph, "グラフ")
+        self.bottom.addTab(self._build_notify_page(), "温度の通知")
+        self.bottom.addTab(self._build_log_page(), "記録")
+        layout.addWidget(self.bottom)
+
         self.sample()
         self.rebuild()
 
-    # 毎秒、表示していなくても値を記録する（最低・最高・グラフのため）
-    def sample(self):
+    # ---------- 設定の読み書き ----------
+
+    def _load_json(self, key, default):
+        try:
+            return json.loads(self.settings.value(key, "") or "null") or default
+        except (ValueError, TypeError):
+            return default
+
+    def _save_names(self):
+        self.settings.setValue("sensors/names", json.dumps(self.names, ensure_ascii=False))
+        self.settings.setValue("sensors/hidden", json.dumps(sorted(self.hidden), ensure_ascii=False))
+
+    # ---------- 通知のページ ----------
+
+    def _build_notify_page(self):
+        page = QWidget()
+        grid = QGridLayout(page)
+        self.notify_on = QCheckBox("温度が高くなったら、画面の右上に通知する")
+        self.notify_on.setChecked(self.settings.value("notify/enabled", "true") == "true")
+        self.notify_on.toggled.connect(
+            lambda on: self.settings.setValue("notify/enabled", "true" if on else "false"))
+        grid.addWidget(self.notify_on, 0, 0, 1, 4)
+        self.limits = {}
+        for col, (kind, label, default) in enumerate(self.NOTIFY_KINDS):
+            box = QSpinBox()
+            box.setRange(40, 110)
+            box.setSuffix(" ℃")
+            box.setValue(int(self.settings.value(f"notify/{kind}", default)))
+            box.valueChanged.connect(lambda v, k=kind: self.settings.setValue(f"notify/{k}", v))
+            self.limits[kind] = box
+            row = QHBoxLayout()
+            row.addWidget(QLabel(f"{label}："))
+            row.addWidget(box)
+            row.addStretch(1)
+            grid.addLayout(row, 1, col)
+        test = QPushButton("通知を試す")
+        test.clicked.connect(lambda: self.notify("くみ窓の通知テスト", "通知はこのように表示されます。"))
+        grid.addWidget(test, 1, 3)
+        grid.addWidget(note_label(
+            "※ 決めた温度を超えると知らせます（同じ場所は5分に1回まで）。"
+            "くみ窓を開いている間だけ働きます（最小化していても大丈夫です）。"), 2, 0, 1, 4)
+        grid.setRowStretch(3, 1)
+        return page
+
+    def notify_kind(self, s):
+        """このセンサーがCPU・GPU・SSDのどれか"""
+        if s["kind"] != "temp" or s.get("detail"):
+            return None
+        group, label = s["group"], s.get("orig_label", s["label"])
+        if group.startswith("CPU") or label.startswith("CPU温度"):
+            return "cpu"
+        if group.startswith("GPU"):
+            return "gpu"
+        if group.startswith(("NVMe", "SATA")):
+            return "ssd"
+        return None
+
+    def notify(self, title, body):
+        """画面右上の通知（notify-send）。使えないときは、くみ窓の中に赤字で出す"""
+        sent = shutil.which("notify-send") and QProcess.startDetached(
+            "notify-send", ["-a", APP_NAME, "-i", "kumimado", "-u", "critical", title, body])
+        self.alert_label.setText(f"⚠ {datetime.now():%H:%M} {title}　{body}")
+        self.alert_label.setVisible(not sent or "テスト" not in title)
+
+    def check_notify(self):
+        if not self.notify_on.isChecked():
+            return
+        now = datetime.now().timestamp()
+        for s in self.latest:
+            kind = self.notify_kind(s)
+            if not kind or s["key"] in self.hidden:
+                continue
+            limit = self.limits[kind].value()
+            if s["value"] >= limit and now - self.last_notified.get(s["key"], 0) >= 300:
+                self.last_notified[s["key"]] = now
+                self.notify(f"温度が高くなっています：{s['value']:.0f} ℃",
+                            f"{s['group']} ― {s['label']} が {limit} ℃ を超えました。")
+
+    # ---------- 記録のページ ----------
+
+    def _build_log_page(self):
+        page = QWidget()
+        grid = QGridLayout(page)
+        grid.addWidget(QLabel("記録する間隔："), 0, 0)
+        self.log_interval = QComboBox()
+        for sec in self.LOG_INTERVALS:
+            self.log_interval.addItem(f"{sec} 秒ごと", sec)
+        saved = int(self.settings.value("log/interval", 5))
+        self.log_interval.setCurrentIndex(max(self.LOG_INTERVALS.index(saved)
+                                              if saved in self.LOG_INTERVALS else 1, 0))
+        self.log_interval.currentIndexChanged.connect(
+            lambda _i: self.settings.setValue("log/interval", self.log_interval.currentData()))
+        grid.addWidget(self.log_interval, 0, 1)
+        self.log_button = QPushButton("記録を始める")
+        self.log_button.clicked.connect(self.toggle_log)
+        grid.addWidget(self.log_button, 0, 2)
+        open_button = QPushButton("記録フォルダを開く")
+        open_button.clicked.connect(self.open_log_folder)
+        grid.addWidget(open_button, 0, 3)
+        self.log_status = note_label("CPU使用率・メモリ・温度・ファンを、表（CSV）に記録します。")
+        grid.addWidget(self.log_status, 1, 0, 1, 4)
+        grid.addWidget(note_label(
+            f"※ 保存先：{self.log_dir()}。LibreOffice Calc で開くと、グラフにして見返せます。"
+            "くみ窓を閉じると記録も止まります。"), 2, 0, 1, 4)
+        grid.setRowStretch(3, 1)
+        grid.setColumnStretch(4, 1)
+        return page
+
+    @staticmethod
+    def log_dir():
+        return Path.home() / "くみ窓の記録"
+
+    def open_log_folder(self):
+        self.log_dir().mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.log_dir())))
+
+    def toggle_log(self):
+        if self.log_file:
+            self.stop_log()
+            return
+        self.log_dir().mkdir(parents=True, exist_ok=True)
+        path = self.log_dir() / f"kumimado_{datetime.now():%Y%m%d_%H%M%S}.csv"
+        # 記録する列は始めたときに決める（ファンが止まっても列はそのまま）
+        self.log_columns = [s for s in self.visible_sensors()
+                            if not s.get("detail") and s["key"] not in self.hidden]
+        try:
+            self.log_file = open(path, "w", encoding="utf-8-sig", newline="")
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"記録ファイルを作れませんでした。\n{exc}")
+            return
+        self.log_writer = csv.writer(self.log_file)
+        self.log_writer.writerow(["日時", "CPU使用率(%)", "メモリ使用(GB)"] +
+                                 [f"{s['group']} {s['label']}({s['unit']})" for s in self.log_columns])
+        self.log_path = path
+        self.log_count = 0
+        self.log_tick = 0
+        self.log_cpu = sysinfo.cpu_usage_sample()
+        self.log_button.setText("記録を止める")
+        self.log_interval.setEnabled(False)
+        self.log_status.setText(f"記録中：{path.name}")
+        self.write_log()
+
+    def stop_log(self):
+        if self.log_file:
+            self.log_file.close()
+        self.log_file = None
+        self.log_button.setText("記録を始める")
+        self.log_interval.setEnabled(True)
+        self.log_status.setText(f"記録を止めました（{self.log_count} 行）：{self.log_path.name}")
+
+    def write_log(self):
+        total, idle = sysinfo.cpu_usage_sample()
+        last_total, last_idle = self.log_cpu
+        self.log_cpu = (total, idle)
+        diff = total - last_total
+        cpu = round(100 * (1 - (idle - last_idle) / diff)) if diff > 0 else ""
+        mem = sysinfo.memory_info()
+        values = {s["key"]: s["value"] for s in self.latest}
+        row = [f"{datetime.now():%Y-%m-%d %H:%M:%S}", cpu, f"{mem['used'] / 1024 / 1024:.2f}"]
+        for s in self.log_columns:
+            v = values.get(s["key"])
+            row.append("" if v is None else (f"{v:.0f}" if s["kind"] == "fan" else f"{v:.1f}"))
+        try:
+            self.log_writer.writerow(row)
+            self.log_file.flush()
+        except OSError:
+            self.stop_log()
+            return
+        self.log_count += 1
+        self.log_status.setText(f"記録中：{self.log_path.name}（{self.log_count} 行）")
+
+    def close_log(self):
+        if self.log_file:
+            self.stop_log()
+
+    # ---------- 名前を変える・隠す ----------
+
+    def sensor_of(self, item):
+        sid = item.data(0, Qt.UserRole) if item else None
+        return next((s for s in self.latest if s["id"] == sid), None)
+
+    def show_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        s = self.sensor_of(item)
+        if not s:
+            return
+        menu = QMenu(self)
+        menu.addAction("名前を変える…", lambda: self.rename(item))
+        if s["key"] in self.names:
+            menu.addAction(f"元の名前（{s['orig_label']}）に戻す", lambda: self.reset_name(s))
+        if s["key"] in self.hidden:
+            menu.addAction("隠すのをやめる", lambda: self.set_hidden(s, False))
+        else:
+            menu.addAction("この項目を隠す", lambda: self.set_hidden(s, True))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def rename(self, item):
+        s = self.sensor_of(item)
+        if not s:
+            return
+        text, ok = QInputDialog.getText(
+            self, APP_NAME, f"新しい名前（元の名前：{s['orig_label']}）\n例：CPUファン、ケース前ファン",
+            text=s["label"])
+        if ok and text.strip():
+            self.names[s["key"]] = text.strip()
+            self._save_names()
+            self.sample(record=False)
+            self.rebuild()
+
+    def reset_name(self, s):
+        self.names.pop(s["key"], None)
+        self._save_names()
+        self.sample(record=False)
+        self.rebuild()
+
+    def set_hidden(self, s, hide):
+        (self.hidden.add if hide else self.hidden.discard)(s["key"])
+        self._save_names()
+        self.rebuild()
+
+    # ---------- 毎秒の処理 ----------
+
+    def sample(self, record=True):
+        """毎秒、表示していなくても値を読む（最低・最高・グラフ・通知・記録のため）"""
         self.latest = sysinfo.sensors()
+        for s in self.latest:
+            s["orig_label"] = s["label"]
+            if s["key"] in self.names:
+                s["label"] = self.names[s["key"]]
+        if not record:
+            return
         for s in self.latest:
             sid, v = s["id"], s["value"]
             self.history.setdefault(sid, deque(maxlen=HISTORY_SECONDS)).append(v)
             self.lowest[sid] = min(self.lowest.get(sid, v), v)
             self.highest[sid] = max(self.highest.get(sid, v), v)
+        self.check_notify()
+        if self.log_file:
+            self.log_tick += 1
+            if self.log_tick >= self.log_interval.currentData():
+                self.log_tick = 0
+                self.write_log()
 
     def visible_sensors(self):
+        show_all = self.show_detail.isChecked()
         return [s for s in self.latest
                 if (self.show_zero.isChecked() or not (s["kind"] == "fan" and s["value"] == 0))
-                and (self.show_detail.isChecked() or not s.get("detail"))]
+                and (show_all or not (s.get("detail") or s["key"] in self.hidden))]
 
     def rebuild(self):
         """表を作り直す"""
@@ -816,8 +1115,13 @@ class SensorTab(QWidget):
                 parent.setFont(0, font)
                 parent.setFlags(parent.flags() & ~Qt.ItemIsSelectable)
                 self.groups[s["group"]] = parent
-            item = QTreeWidgetItem(parent, [s["label"], "", "", ""])
+            label = s["label"] + ("（隠し中）" if s["key"] in self.hidden else "")
+            item = QTreeWidgetItem(parent, [label, "", "", ""])
             item.setData(0, Qt.UserRole, s["id"])
+            if s["key"] in self.names:
+                item.setToolTip(0, f"元の名前：{s['orig_label']}")
+            if s["key"] in self.hidden or s.get("detail"):
+                item.setForeground(0, QColor("#9aa5b1"))
             for col in (1, 2, 3):
                 item.setTextAlignment(col, Qt.AlignRight | Qt.AlignVCenter)
             self.items[s["id"]] = item
@@ -856,8 +1160,8 @@ class SensorTab(QWidget):
                 continue
             kind, sid = s["kind"], s["id"]
             item.setText(1, sysinfo.format_sensor(kind, s["value"]))
-            item.setText(2, sysinfo.format_sensor(kind, self.lowest[sid]))
-            item.setText(3, sysinfo.format_sensor(kind, self.highest[sid]))
+            item.setText(2, sysinfo.format_sensor(kind, self.lowest.get(sid, s["value"])))
+            item.setText(3, sysinfo.format_sensor(kind, self.highest.get(sid, s["value"])))
             trusted = kind == "temp" and not s.get("detail")
             hot = trusted and s["value"] >= 80
             warm = trusted and s["value"] >= 70
@@ -873,7 +1177,7 @@ class SensorTab(QWidget):
                                 sensor["kind"], self.history.get(sid, []))
 
     def refresh(self):
-        # 0 rpm のファンが回り始めた／止まったときは表を作り直す
+        # ファンが回り始めた／止まったときや、名前が変わったときは表を作り直す
         if set(s["id"] for s in self.visible_sensors()) != set(self.items):
             self.rebuild()
         else:
@@ -1160,6 +1464,10 @@ class MainWindow(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(1000)
+
+    def closeEvent(self, event):
+        self.sensor_tab.close_log()  # 記録中ならファイルをきちんと閉じる
+        super().closeEvent(event)
 
     def read_admin(self):
         for b in (self.memory_tab.slot_button, self.storage_tab.health_button):

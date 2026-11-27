@@ -78,7 +78,7 @@ Priority: optional
 Architecture: all
 Installed-Size: $SIZE
 Depends: python3, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, pciutils, dmidecode, pkexec | policykit-1
-Recommends: smartmontools
+Recommends: smartmontools, libnotify-bin
 Maintainer: 飯田顕治 <kenjiiida-commits@users.noreply.github.com>
 Homepage: https://github.com/kenjiiida-commits/KumiMado
 Description: Japanese hardware information viewer for Ubuntu (like CPU-Z)

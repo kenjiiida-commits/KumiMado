@@ -795,6 +795,12 @@ def sensors():
                 result.append({"id": str(hw / kind), "group": group, "label": "消費電力",
                                "kind": "power", "value": value / 1_000_000, "unit": "W", "detail": False})
                 break
+    # 再起動しても変わらない「センサーの名札」（名前の変更・隠す設定の保存に使う）
+    for item in result:
+        f = Path(item["id"])
+        hw = f.parent
+        device = os.path.basename(os.path.realpath(hw / "device")) if (hw / "device").exists() else ""
+        item["key"] = f"{_read(hw / 'name')}|{device}|{f.name}"
     return result
 
 
@@ -806,3 +812,89 @@ def format_sensor(kind, value):
     if kind == "power":
         return f"{value:.1f} W"
     return f"{value}"
+
+
+# ------------------------------------------------------------
+# メモリを使っているソフト（順位）
+# ------------------------------------------------------------
+
+_PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _proc_name(pid_dir):
+    """表示用のソフト名。python3 などはスクリプト名を足す"""
+    comm = _read(pid_dir / "comm")
+    if comm.startswith("python") or comm in ("node", "java", "electron"):
+        try:
+            args = [a.decode("utf-8", "replace")
+                    for a in (pid_dir / "cmdline").read_bytes().split(b"\0")]
+            for i, a in enumerate(args[1:], start=1):
+                if a == "-m" and i + 1 < len(args):
+                    return f"{comm}（{args[i + 1]}）"
+                if a == "-c":
+                    break
+                if a and not a.startswith("-"):
+                    return f"{comm}（{os.path.basename(a)[:40]}）"
+        except OSError:
+            pass
+    return comm or pid_dir.name
+
+
+def _gpu_memory_kb(pid_dir):
+    """このプロセスがGPU用に確保したメモリ（KB）。amdgpu などの fdinfo から読む。
+    内蔵GPUでLLMを動かすと、モデルの多くはここ（共有メモリ）に置かれる。"""
+    total = 0
+    seen = set()
+    try:
+        fds = list((pid_dir / "fdinfo").iterdir())
+    except OSError:
+        return 0
+    for fd in fds:
+        text = _read(fd)
+        if "drm-client-id" not in text:
+            continue
+        info = {}
+        for line in text.splitlines():
+            k, _, v = line.partition(":")
+            info[k.strip()] = v.strip()
+        client = info.get("drm-client-id")
+        if client in seen:
+            continue
+        seen.add(client)
+        for region in ("vram", "gtt"):
+            raw = info.get(f"drm-memory-{region}") or info.get(f"drm-total-{region}")
+            if raw:
+                m = re.match(r"(\d+)\s*(KiB|MiB|GiB)?", raw)
+                if m:
+                    num = int(m.group(1))
+                    total += num * {"KiB": 1, "MiB": 1024, "GiB": 1024 * 1024}.get(m.group(2) or "KiB", 1)
+    return total
+
+
+def top_memory(count=5, with_gpu=True):
+    """メモリを多く使っているソフトの上位。同じ名前のプロセスはまとめる。
+    [{'name', 'ram_kb', 'gpu_kb', 'total_kb', 'procs'}]"""
+    groups = {}
+    my_uid = os.getuid()
+    for pid_dir in Path("/proc").iterdir():
+        if not pid_dir.name.isdigit():
+            continue
+        statm = _read(pid_dir / "statm").split()
+        if len(statm) < 2:
+            continue
+        rss_kb = int(statm[1]) * _PAGE // 1024
+        if rss_kb == 0:
+            continue  # カーネルのスレッドなど
+        name = _proc_name(pid_dir)
+        g = groups.setdefault(name, {"name": name, "ram_kb": 0, "gpu_kb": 0, "procs": 0})
+        g["ram_kb"] += rss_kb
+        g["procs"] += 1
+        if with_gpu:
+            try:
+                if pid_dir.stat().st_uid == my_uid:
+                    g["gpu_kb"] += _gpu_memory_kb(pid_dir)
+            except OSError:
+                pass
+    for g in groups.values():
+        g["total_kb"] = g["ram_kb"] + g["gpu_kb"]
+    return sorted(groups.values(), key=lambda g: g["total_kb"], reverse=True)[:count]
