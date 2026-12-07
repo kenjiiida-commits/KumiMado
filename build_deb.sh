@@ -16,7 +16,7 @@ mkdir -p "$BUILD/DEBIAN" "$LIB" "$BUILD/usr/bin" \
          "$BUILD/usr/share/doc/$NAME"
 
 # 本体
-install -m 644 kumimado.py sysinfo.py parts.py admin.py report.py cpus.json "$LIB/"
+install -m 644 kumimado.py sysinfo.py parts.py admin.py report.py devices.py bench.py cpus.json "$LIB/"
 install -m 755 kumimado_helper.py "$LIB/"
 
 # 起動用のコマンド
@@ -77,7 +77,7 @@ Section: utils
 Priority: optional
 Architecture: all
 Installed-Size: $SIZE
-Depends: python3, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, pciutils, dmidecode, pkexec | policykit-1
+Depends: python3, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, pciutils, usbutils, dmidecode, pkexec | policykit-1
 Recommends: smartmontools, libnotify-bin
 Maintainer: 飯田顕治 <kenjiiida-commits@users.noreply.github.com>
 Homepage: https://github.com/kenjiiida-commits/KumiMado

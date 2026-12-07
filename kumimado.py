@@ -12,56 +12,126 @@ from collections import deque
 
 import csv
 import json
+import os
 import shutil
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPointF, QProcess, QRectF, QSettings, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QActionGroup, QBrush, QColor, QDesktopServices, QFont, QIcon, QPalette, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QInputDialog, QMenu, QMessageBox, QSpinBox, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
+    QApplication, QFileDialog, QInputDialog, QMenu, QMessageBox, QSpinBox, QSystemTrayIcon, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
     QAbstractItemView, QLabel, QLineEdit, QProgressBar, QPushButton, QTableWidget,
     QTableWidgetItem, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import admin
+import devices
 import parts
 import report
 import sysinfo
 
 APP_NAME = "くみ窓"
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 LABEL_WIDTH = 160
 
-STYLE = """
-QGroupBox {
+# ------------------------------------------------------------
+# 配色（明るい／暗い）
+# ------------------------------------------------------------
+
+LIGHT = {
+    "border": "#9fb3c8", "title": "#1f4e79", "field_bg": "#f4f8fc", "field_border": "#c8d6e5",
+    "text": "#102a43", "note": "#52606d", "grid": "#d9e2ec", "muted": "#9aa5b1",
+    "accent": "#4a90d9", "line": "#2f80ed", "red": "#d64545", "orange": "#c27c0e",
+    "green": "#2e7d32", "highlight_bg": "#fff4d6",
+}
+DARK = {
+    "border": "#4a5a6a", "title": "#8cc4ff", "field_bg": "#1e2730", "field_border": "#3a4652",
+    "text": "#e4ecf4", "note": "#9aa8b6", "grid": "#34404c", "muted": "#6b7785",
+    "accent": "#4a90d9", "line": "#5aa2ff", "red": "#ff6b6b", "orange": "#f0a640",
+    "green": "#5cc46a", "highlight_bg": "#4a3d1a",
+}
+C = dict(LIGHT)  # 今使っている配色（起動時に決める）
+
+
+def make_style():
+    return f"""
+QGroupBox {{
     font-weight: bold;
-    border: 1px solid #9fb3c8;
+    border: 1px solid {C['border']};
     border-radius: 6px;
     margin-top: 10px;
     padding-top: 6px;
-}
-QGroupBox::title {
+}}
+QGroupBox::title {{
     subcontrol-origin: margin;
     left: 10px;
     padding: 0 4px;
-    color: #1f4e79;
-}
-QLineEdit[readOnly="true"] {
-    background: #f4f8fc;
-    border: 1px solid #c8d6e5;
+    color: {C['title']};
+}}
+QLineEdit[readOnly="true"] {{
+    background: {C['field_bg']};
+    border: 1px solid {C['field_border']};
     border-radius: 3px;
     padding: 2px 4px;
-    color: #102a43;
-}
-QProgressBar {
-    border: 1px solid #9fb3c8;
+    color: {C['text']};
+}}
+QProgressBar {{
+    border: 1px solid {C['border']};
     border-radius: 3px;
     text-align: center;
     height: 18px;
-}
-QProgressBar::chunk { background: #4a90d9; }
+}}
+QProgressBar::chunk {{ background: {C['accent']}; }}
 """
+
+
+STYLE = make_style()
+
+
+def system_prefers_dark():
+    """Ubuntu（GNOME）が暗い配色かどうか"""
+    try:
+        hints = QApplication.styleHints()
+        if hasattr(hints, "colorScheme") and hints.colorScheme() == Qt.ColorScheme.Dark:
+            return True
+    except Exception:
+        pass
+    if shutil.which("gsettings"):
+        try:
+            out = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                                 capture_output=True, text=True, timeout=3).stdout
+            return "dark" in out
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def apply_theme(app, mode):
+    """mode：auto（Ubuntuに合わせる）／light／dark"""
+    dark = system_prefers_dark() if mode == "auto" else mode == "dark"
+    C.clear()
+    C.update(DARK if dark else LIGHT)
+    if dark:
+        pal = QPalette()
+        base, window, text = QColor("#161b21"), QColor("#1f262e"), QColor(C["text"])
+        for role, color in ((QPalette.Window, window), (QPalette.WindowText, text),
+                            (QPalette.Base, base), (QPalette.AlternateBase, window),
+                            (QPalette.Text, text), (QPalette.Button, QColor("#28313b")),
+                            (QPalette.ButtonText, text), (QPalette.ToolTipBase, window),
+                            (QPalette.ToolTipText, text), (QPalette.PlaceholderText, QColor(C["muted"])),
+                            (QPalette.Highlight, QColor("#2f6fb0")),
+                            (QPalette.HighlightedText, QColor("#ffffff")),
+                            (QPalette.Link, QColor(C["line"]))):
+            pal.setColor(role, color)
+        pal.setColor(QPalette.Disabled, QPalette.Text, QColor(C["muted"]))
+        pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(C["muted"]))
+        app.setPalette(pal)
+    else:
+        app.setPalette(app.style().standardPalette())
+    app.setStyleSheet(make_style())
+    return dark
 
 
 class InfoGroup(QGroupBox):
@@ -302,7 +372,7 @@ class BoardTab(QWidget):
 
         note = QLabel("※ 自作PCでは「パソコン本体」が（未設定）になるのが普通です。")
         note.setWordWrap(True)
-        note.setStyleSheet("color: #52606d;")
+        note.setStyleSheet(f"color: {C['note']};")
         layout.addWidget(note)
         layout.addStretch(1)
 
@@ -418,7 +488,7 @@ class MemoryTab(QWidget):
         explain = QLabel("※ 表示される合計は、内蔵GPUやシステムが先に確保した分を除いた量なので、"
                          "挿したメモリより少し少なく見えます。")
         explain.setWordWrap(True)
-        explain.setStyleSheet("color: #52606d;")
+        explain.setStyleSheet(f"color: {C['note']};")
         layout.addWidget(explain)
         layout.addStretch(1)
         self.refresh()
@@ -492,7 +562,7 @@ class MemoryTab(QWidget):
 def note_label(text=""):
     label = QLabel(text)
     label.setWordWrap(True)
-    label.setStyleSheet("color: #52606d; font-weight: normal;")
+    label.setStyleSheet(f"color: {C['note']}; font-weight: normal;")
     return label
 
 
@@ -686,8 +756,8 @@ class StorageTab(QWidget):
         self.health_msg.setText("SSD/HDD自身が記録している情報です。")
         for key in self.health.fields:
             self.health.set(key, health.get(key, "（取得できません）"))
-        color = ("#2e7d32" if health["status"] == "良好"
-                 else "#d64545" if health["status"].startswith("危険") else "#c27c0e")
+        color = (C["green"] if health["status"] == "良好"
+                 else C["red"] if health["status"].startswith("危険") else C["orange"])
         self.health.fields["status"].setStyleSheet(f"color: {color}; font-weight: bold;")
         self.health.show()
 
@@ -724,11 +794,11 @@ class HistoryGraph(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        p.fillRect(rect, QColor("#f4f8fc"))
-        p.setPen(QPen(QColor("#9fb3c8")))
+        p.fillRect(rect, QColor(C["field_bg"]))
+        p.setPen(QPen(QColor(C["border"])))
         p.drawRoundedRect(rect, 6, 6)
 
-        p.setPen(QColor("#1f4e79"))
+        p.setPen(QColor(C["title"]))
         title_font = QFont(self.font())
         title_font.setBold(True)
         p.setFont(title_font)
@@ -747,17 +817,17 @@ class HistoryGraph(QWidget):
             low = max(low, 0)
 
         # 目盛り（横線4本）
-        p.setPen(QPen(QColor("#d9e2ec"), 1))
+        p.setPen(QPen(QColor(C["grid"]), 1))
         for i in range(5):
             y = plot.top() + plot.height() * i / 4
             p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             value = high - (high - low) * i / 4
-            p.setPen(QColor("#52606d"))
+            p.setPen(QColor(C["note"]))
             p.drawText(QRectF(0, y - 9, plot.left() - 6, 18), Qt.AlignRight | Qt.AlignVCenter,
                        sysinfo.format_sensor(self.kind, value).replace(".0 ", " "))
-            p.setPen(QPen(QColor("#d9e2ec"), 1))
+            p.setPen(QPen(QColor(C["grid"]), 1))
 
-        p.setPen(QColor("#52606d"))
+        p.setPen(QColor(C["note"]))
         p.drawText(QRectF(plot.left(), plot.bottom() + 4, plot.width(), 18), Qt.AlignLeft, "3分前")
         p.drawText(QRectF(plot.left(), plot.bottom() + 4, plot.width(), 18), Qt.AlignRight, "今")
 
@@ -772,7 +842,7 @@ class HistoryGraph(QWidget):
                 path.moveTo(point)
             else:
                 path.lineTo(point)
-        color = QColor("#d64545") if self.kind == "temp" and values[-1] >= 80 else QColor("#2f80ed")
+        color = QColor(C["red"]) if self.kind == "temp" and values[-1] >= 80 else QColor(C["line"])
         p.setPen(QPen(color, 2))
         p.drawPath(path)
         p.setBrush(QBrush(color))
@@ -829,7 +899,7 @@ class SensorTab(QWidget):
 
         self.alert_label = QLabel()
         self.alert_label.setWordWrap(True)
-        self.alert_label.setStyleSheet("color: #d64545; font-weight: bold;")
+        self.alert_label.setStyleSheet(f"color: {C['red']}; font-weight: bold;")
         self.alert_label.hide()
         layout.addWidget(self.alert_label)
 
@@ -1121,7 +1191,7 @@ class SensorTab(QWidget):
             if s["key"] in self.names:
                 item.setToolTip(0, f"元の名前：{s['orig_label']}")
             if s["key"] in self.hidden or s.get("detail"):
-                item.setForeground(0, QColor("#9aa5b1"))
+                item.setForeground(0, QColor(C["muted"]))
             for col in (1, 2, 3):
                 item.setTextAlignment(col, Qt.AlignRight | Qt.AlignVCenter)
             self.items[s["id"]] = item
@@ -1165,8 +1235,8 @@ class SensorTab(QWidget):
             trusted = kind == "temp" and not s.get("detail")
             hot = trusted and s["value"] >= 80
             warm = trusted and s["value"] >= 70
-            item.setForeground(1, QColor("#d64545") if hot else QColor("#c27c0e") if warm
-                               else QColor("#102a43"))
+            item.setForeground(1, QColor(C["red"]) if hot else QColor(C["orange"]) if warm
+                               else QColor(C["text"]))
         self.update_graph()
 
     def update_graph(self):
@@ -1352,7 +1422,7 @@ class PartsTab(QWidget):
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if is_me:
                     item.setFont(bold)
-                    item.setBackground(QColor("#fff4d6"))
+                    item.setBackground(QColor(C["highlight_bg"]))
                 self.table.setItem(row, col, item)
         self.table.setSortingEnabled(True)
         self.table.sortItems(sort_col, sort_order)
@@ -1375,13 +1445,13 @@ class PartsTab(QWidget):
         if c.get("note"):
             lines.append(f"特徴：{c['note']}")
         if self.is_current(c):
-            lines.append("<span style='color:#1f4e79'>★ 今このPCで使っているCPUです。</span>")
+            lines.append(f"<span style='color:{C['title']}'>★ 今このPCで使っているCPUです。</span>")
         elif self.my_socket and c["socket"] == self.my_socket:
-            lines.append(f"<span style='color:#2e7d32'>✔ 今のマザーボード（{self.my_socket}）に挿せます。"
+            lines.append(f"<span style='color:{C['green']}'>✔ 今のマザーボード（{self.my_socket}）に挿せます。"
                          "ただし、新しいCPUはBIOSの更新が必要なことがあるので、"
                          "マザーボードメーカーの対応CPU一覧も確認してください。</span>")
         elif self.my_socket:
-            lines.append(f"<span style='color:#d64545'>✖ ソケットが違う（{c['socket']}）ので、"
+            lines.append(f"<span style='color:{C['red']}'>✖ ソケットが違う（{c['socket']}）ので、"
                          f"今のマザーボード（{self.my_socket}）には挿せません。</span>")
         if not c["igpu"]:
             lines.append("※ 内蔵GPUがないので、グラフィックボードが必要です。")
@@ -1414,14 +1484,373 @@ class PartsTab(QWidget):
 
 
 # ------------------------------------------------------------
+# 接続機器 タブ（USB・PCIe）
+# ------------------------------------------------------------
+
+class DevicesTab(QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        self.inner = QTabWidget()
+
+        # USB
+        usb_page = QWidget()
+        usb_layout = QVBoxLayout(usb_page)
+        self.usb_tree = QTreeWidget()
+        self.usb_tree.setHeaderLabels(["機器", "種類", "つながっている速さ", "メーカー", "ID"])
+        self.usb_tree.header().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.usb_tree.header().setStretchLastSection(True)
+        usb_layout.addWidget(self.usb_tree, 1)
+        self.usb_note = note_label()
+        usb_layout.addWidget(self.usb_note)
+        usb_layout.addWidget(note_label(
+            "※ 機器を挿したり抜いたりすると、数秒で表に反映されます。"
+            "同じコントローラーが「USB 2.0側」と「USB 3.x側」の2つに分かれて出るのは普通です。"))
+        self.inner.addTab(usb_page, "USB")
+
+        # PCIe
+        pci_page = QWidget()
+        pci_layout = QVBoxLayout(pci_page)
+        self.pci_tree = QTreeWidget()
+        self.pci_tree.setHeaderLabels(["種類", "名前", "メーカー", "PCIe接続", "ドライバ", "場所"])
+        self.pci_tree.setRootIsDecorated(False)
+        self.pci_tree.header().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.pci_tree.header().setStretchLastSection(True)
+        pci_layout.addWidget(self.pci_tree, 1)
+        row = QHBoxLayout()
+        self.show_minor = QCheckBox("内部のブリッジなど、ふだん見なくていい機器も表示")
+        self.show_minor.toggled.connect(self.fill_pci)
+        row.addWidget(self.show_minor)
+        row.addStretch(1)
+        reload_button = QPushButton("読み直す")
+        reload_button.clicked.connect(self.load_pci)
+        row.addWidget(reload_button)
+        pci_layout.addLayout(row)
+        pci_layout.addWidget(note_label(
+            "※ PCIe接続は「今の速さ（最大の速さ）」です。何もしていないときは、"
+            "省電力のために今の速さが下がることがあります。"))
+        self.inner.addTab(pci_page, "PCIe（拡張カード・内蔵の機器）")
+
+        layout.addWidget(self.inner)
+        self._usb_signature = None
+        self._tick = 0
+        self.pci = []
+        self.load_pci()
+        self.refresh()
+
+    # ---------- USB ----------
+
+    def refresh(self):
+        self._tick += 1
+        if self._tick % 3 != 1:
+            return  # 3秒ごとに調べる
+        usb = devices.usb_devices()
+        signature = [(u["name"], u["ids"], u["speed"]) for u in usb]
+        if signature == self._usb_signature:
+            return
+        self._usb_signature = signature
+        self.fill_usb(usb)
+
+    def fill_usb(self, usb):
+        self.usb_tree.clear()
+        items = {}
+        slow = []
+        for u in usb:
+            if u["root"]:
+                side = "USB 2.0側" if u["speed"] in ("480", "12", "1.5") else "USB 3.x側"
+                text = [f"{u['product']}　{side}", "コントローラー", u["speed_text"], "", ""]
+                item = QTreeWidgetItem(self.usb_tree, text)
+                font = item.font(0)
+                font.setBold(True)
+                item.setFont(0, font)
+            else:
+                parent = items.get(u["parent"])
+                text = [u["product"], u["kind"], u["speed_text"], u["maker"], u["ids"]]
+                item = QTreeWidgetItem(parent, text) if parent else QTreeWidgetItem(self.usb_tree, text)
+                if devices.slow_connection(u):
+                    item.setForeground(2, QColor(C["orange"]))
+                    item.setToolTip(2, "速いポートに、遅い規格でつながっています")
+                    slow.append(u["product"])
+            items[u["name"]] = item
+        self.usb_tree.expandAll()
+        if not usb:
+            QTreeWidgetItem(self.usb_tree, ["USB機器が見つかりません", "", "", "", ""])
+        if slow:
+            self.usb_note.setText(
+                "⚠ " + "、".join(slow) + " は、速いUSBポートにつながっているのに、遅い規格（USB 2.0以下）で"
+                "動いています。ケーブルや機器がUSB 3に対応しているか、奥まで挿さっているかを確かめてみてください。")
+            self.usb_note.setStyleSheet(f"color: {C['orange']}; font-weight: normal;")
+        else:
+            self.usb_note.setText("")
+
+    # ---------- PCIe ----------
+
+    def load_pci(self):
+        self.pci = devices.pci_devices()
+        self.fill_pci()
+
+    def fill_pci(self):
+        self.pci_tree.clear()
+        for d in self.pci:
+            if d["minor"] and not self.show_minor.isChecked():
+                continue
+            item = QTreeWidgetItem(self.pci_tree, [d["kind"], d["name"], d["maker"], d["link"],
+                                                   d["driver"], d["address"]])
+            if d["minor"]:
+                for col in range(6):
+                    item.setForeground(col, QColor(C["muted"]))
+
+# ------------------------------------------------------------
+# ベンチマーク タブ
+# ------------------------------------------------------------
+
+BENCH_FILE = Path.home() / ".local" / "share" / "kumimado" / "bench.json"
+BENCH_SECONDS = 10
+
+
+class BenchTab(QWidget):
+    def __init__(self, get_cpu_temp):
+        super().__init__()
+        self.get_cpu_temp = get_cpu_temp  # 今のCPU温度を返す関数（センサータブから）
+        self.history = self._load()
+        self.queue = []       # これから測るスレッド数の列
+        self.process = None
+        self.current = {}     # 今回の結果
+        self.remaining = 0
+        layout = QVBoxLayout(self)
+
+        run_box = QGroupBox("測る")
+        run_layout = QGridLayout(run_box)
+        run_layout.addWidget(QLabel("メモ："), 0, 0)
+        self.memo = QLineEdit()
+        self.memo.setPlaceholderText("例：BIOS更新前、CPUクーラー交換後 など（なくてもかまいません）")
+        run_layout.addWidget(self.memo, 0, 1, 1, 3)
+        threads = os.cpu_count() or 1
+        self.buttons = []
+        for col, (text, plan) in enumerate((
+                (f"1コアで測る（{BENCH_SECONDS}秒）", [1]),
+                (f"全コアで測る（{BENCH_SECONDS}秒）", [threads]),
+                (f"両方測る（{BENCH_SECONDS * 2}秒）", [1, threads]))):
+            b = QPushButton(text)
+            b.clicked.connect(lambda _c=False, p=plan: self.start(p))
+            run_layout.addWidget(b, 1, col + 1)
+            self.buttons.append(b)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFormat("待機中")
+        run_layout.addWidget(self.progress, 2, 0, 1, 4)
+        run_layout.setColumnStretch(1, 1)
+        run_layout.setColumnStretch(2, 1)
+        run_layout.setColumnStretch(3, 1)
+        layout.addWidget(run_box)
+
+        self.result = InfoGroup("今回の結果", [
+            ("single", "1コアのスコア"), ("multi", "全コアのスコア"),
+            ("ratio", "全コア ÷ 1コア"), ("temp", "測っている間の最高温度"), ("compare", "前回とくらべて"),
+        ])
+        for key in self.result.fields:
+            self.result.set(key, "―")
+        layout.addWidget(self.result)
+
+        hist_box = QGroupBox("これまでの記録")
+        hist_layout = QVBoxLayout(hist_box)
+        self.table = QTreeWidget()
+        self.table.setHeaderLabels(["日時", "1コア", "全コア", "最高温度", "BIOS", "メモ"])
+        self.table.setRootIsDecorated(False)
+        self.table.header().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.header().setStretchLastSection(True)
+        self.table.setMinimumHeight(140)
+        hist_layout.addWidget(self.table)
+        row = QHBoxLayout()
+        row.addWidget(note_label(
+            "※ スコアは、くみ窓どうしで比べるための数字です（1秒間にできた計算の量）。"
+            "CPU-Zなどほかのソフトのスコアとは比べられません。"
+            "測るときは、ほかのソフトをできるだけ閉じてください。"), 1)
+        delete = QPushButton("選んだ記録を消す")
+        delete.clicked.connect(self.delete_selected)
+        row.addWidget(delete, 0, Qt.AlignTop)
+        hist_layout.addLayout(row)
+        layout.addWidget(hist_box, 1)
+
+        self.tick = QTimer(self)
+        self.tick.timeout.connect(self.on_tick)
+        self.fill_table()
+
+    # ---------- 記録の読み書き ----------
+
+    def _load(self):
+        try:
+            data = json.loads(BENCH_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save(self):
+        try:
+            BENCH_FILE.parent.mkdir(parents=True, exist_ok=True)
+            BENCH_FILE.write_text(json.dumps(self.history, ensure_ascii=False, indent=1),
+                                  encoding="utf-8")
+        except OSError:
+            pass
+
+    def fill_table(self):
+        self.table.clear()
+        for rec in reversed(self.history):
+            item = QTreeWidgetItem(self.table, [
+                rec.get("date", "")[:16], str(rec.get("single", "―")), str(rec.get("multi", "―")),
+                f"{rec['temp']:.0f} ℃" if rec.get("temp") is not None else "―",
+                rec.get("bios", ""), rec.get("memo", "")])
+            for col in (1, 2, 3):
+                item.setTextAlignment(col, Qt.AlignRight | Qt.AlignVCenter)
+            item.setData(0, Qt.UserRole, rec.get("date"))  # 秒まで入れて、記録を見分ける
+
+    def delete_selected(self):
+        item = self.table.currentItem()
+        if not item:
+            return
+        date = item.data(0, Qt.UserRole)
+        self.history = [r for r in self.history if r.get("date") != date]
+        self._save()
+        self.fill_table()
+
+    # ---------- 測る ----------
+
+    def start(self, plan):
+        if self.process is not None:
+            return
+        self.queue = list(plan)
+        self.current = {"temp": None}
+        for b in self.buttons:
+            b.setEnabled(False)
+        for key in self.result.fields:
+            self.result.set(key, "測っています…" if key in ("single", "multi") else "―")
+        self.run_next()
+
+    def run_next(self):
+        if not self.queue:
+            self.finish()
+            return
+        threads = self.queue.pop(0)
+        self.running_threads = threads
+        script = Path(__file__).resolve().parent / "bench.py"
+        self.process = QProcess(self)
+        self.process.finished.connect(self.on_finished)
+        self.process.start(sys.executable, ["-I", str(script), "--threads", str(threads),
+                                            "--seconds", str(BENCH_SECONDS)])
+        self.remaining = BENCH_SECONDS + 1
+        self.started = datetime.now().timestamp()
+        self.tick.start(200)
+
+    def on_tick(self):
+        elapsed = datetime.now().timestamp() - self.started
+        pct = min(100, int(elapsed / (BENCH_SECONDS + 1) * 100))
+        label = "1コア" if self.running_threads == 1 else f"全コア（{self.running_threads}スレッド）"
+        self.progress.setValue(pct)
+        self.progress.setFormat(f"{label}で測っています… {pct}%")
+        temp = self.get_cpu_temp()
+        if temp is not None:
+            self.current["temp"] = max(temp, self.current["temp"] or temp)
+
+    def on_finished(self, code, _status):
+        self.tick.stop()
+        out = bytes(self.process.readAllStandardOutput()).decode("utf-8", "replace")
+        self.process = None
+        try:
+            data = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            self.progress.setFormat(f"測れませんでした（終了コード {code}）")
+            self.queue = []
+            self.finish(failed=True)
+            return
+        key = "single" if data["threads"] == 1 else "multi"
+        self.current[key] = data["score"]
+        self.result.set(key, f"{data['score']:,}")
+        self.run_next()
+
+    def finish(self, failed=False):
+        for b in self.buttons:
+            b.setEnabled(True)
+        if failed or not (self.current.get("single") or self.current.get("multi")):
+            return
+        self.progress.setValue(100)
+        self.progress.setFormat("測り終わりました")
+        cur = self.current
+        if cur.get("single") and cur.get("multi"):
+            self.result.set("ratio", f"{cur['multi'] / cur['single']:.1f} 倍")
+        if cur.get("temp") is not None:
+            self.result.set("temp", f"{cur['temp']:.0f} ℃")
+        # 前回（同じ種類を測った直近の記録）とくらべる
+        parts = []
+        for key, label in (("single", "1コア"), ("multi", "全コア")):
+            if not cur.get(key):
+                continue
+            prev = next((r[key] for r in reversed(self.history) if r.get(key)), None)
+            if prev:
+                diff = (cur[key] - prev) / prev * 100
+                parts.append(f"{label} {diff:+.1f}%")
+        self.result.set("compare", "、".join(parts) if parts else "（初めての記録です）")
+        board = sysinfo.board_info()
+        self.history.append({
+            "date": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
+            "single": cur.get("single"), "multi": cur.get("multi"), "temp": cur.get("temp"),
+            "bios": board.get("bios_version", ""), "cpu": sysinfo.cpu_static()["name"],
+            "memo": self.memo.text().strip(),
+        })
+        self._save()
+        self.fill_table()
+
+    def stop(self):
+        if self.process is not None:
+            self.queue = []
+            self.process.kill()
+            self.process.waitForFinished(2000)
+
+# ------------------------------------------------------------
 # メイン画面
 # ------------------------------------------------------------
 
+# ------------------------------------------------------------
+# 画面上部のバーのアイコン（常駐）
+# ------------------------------------------------------------
+
+AUTOSTART_FILE = Path.home() / ".config" / "autostart" / "kumimado.desktop"
+
+
+def temp_icon(temp):
+    """CPU温度の数字を書いたアイコン"""
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    if temp is None:
+        color = QColor("#52606d")
+    elif temp >= 80:
+        color = QColor("#d64545")
+    elif temp >= 70:
+        color = QColor("#c27c0e")
+    else:
+        color = QColor("#3a6ea5")
+    p.setPen(Qt.NoPen)
+    p.setBrush(color)
+    p.drawRoundedRect(QRectF(2, 2, 60, 60), 14, 14)
+    p.setPen(QColor("white"))
+    font = QFont()
+    font.setBold(True)
+    font.setPixelSize(36 if temp is not None and temp < 100 else 26)
+    p.setFont(font)
+    p.drawText(QRectF(0, 0, 64, 64), Qt.AlignCenter, "--" if temp is None else f"{temp:.0f}")
+    p.end()
+    return QIcon(pix)
+
+
 class MainWindow(QWidget):
-    def __init__(self):
+    def __init__(self, start_hidden=False):
         super().__init__()
+        self.settings = QSettings("kumimado", "kumimado")
+        self.quitting = False
         self.setWindowTitle(f"{APP_NAME} ― パソコンの中身を見る窓")
-        self.resize(820, 780)
+        self.resize(820, 800)
         layout = QVBoxLayout(self)
 
         self.tabs = QTabWidget()
@@ -1435,8 +1864,12 @@ class MainWindow(QWidget):
         self.storage_tab = StorageTab()
         self.tabs.addTab(self.gpu_tab, "GPU")
         self.tabs.addTab(self.storage_tab, "ストレージ")
+        self.devices_tab = DevicesTab()
+        self.tabs.addTab(self.devices_tab, "接続機器")
         self.sensor_tab = SensorTab()
         self.tabs.addTab(self.sensor_tab, "センサー")
+        self.bench_tab = BenchTab(self.cpu_temp)
+        self.tabs.addTab(self.bench_tab, "ベンチマーク")
         self.parts_tab = PartsTab()
         self.tabs.addTab(self.parts_tab, "パーツ情報")
         layout.addWidget(self.tabs)
@@ -1449,9 +1882,12 @@ class MainWindow(QWidget):
 
         bottom = QHBoxLayout()
         version = QLabel(f"{APP_NAME}  Ver.{APP_VERSION}")
-        version.setStyleSheet("color: #52606d;")
+        version.setStyleSheet(f"color: {C['note']};")
         bottom.addWidget(version)
         bottom.addStretch(1)
+        settings_button = QPushButton("設定")
+        settings_button.setMenu(self.build_settings_menu())
+        bottom.addWidget(settings_button)
         export_button = QPushButton("レポートを書き出す")
         export_button.setToolTip("全部のタブの情報をテキストファイルに保存します")
         export_button.clicked.connect(self.export_report)
@@ -1461,13 +1897,165 @@ class MainWindow(QWidget):
         bottom.addWidget(close_button)
         layout.addLayout(bottom)
 
+        # 窓の大きさ・位置・最後に開いていたタブを元に戻す
+        geometry = self.settings.value("window/geometry")
+        if geometry:
+            self.restoreGeometry(geometry)
+        tab = int(self.settings.value("window/tab", 0))
+        if 0 <= tab < self.tabs.count():
+            self.tabs.setCurrentIndex(tab)
+        self.tabs.currentChanged.connect(self.on_tab_changed)
+
+        # バーのアイコン
+        self.tray = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(temp_icon(None), self)
+            menu = QMenu()
+            menu.addAction("くみ窓を開く", self.show_window)
+            menu.addSeparator()
+            menu.addAction("くみ窓を終了する", self.quit_app)
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(self.on_tray_activated)
+            self.tray.setVisible(self.tray_enabled())
+        self._cpu_stat = sysinfo.cpu_usage_sample()
+        self._cpu_usage = 0
+
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(1000)
+        self.start_hidden = start_hidden and self.tray is not None and self.tray.isVisible()
+
+    def on_tab_changed(self, index):
+        self.settings.setValue("window/tab", index)
+        current = self.tabs.widget(index)
+        if hasattr(current, "refresh"):
+            current.refresh()  # 切り替えたらすぐ最新にする
+
+    # ---------- 設定 ----------
+
+    def build_settings_menu(self):
+        menu = QMenu(self)
+        theme_menu = menu.addMenu("配色")
+        group = QActionGroup(self)
+        current = self.settings.value("view/theme", "auto")
+        for value, text in (("auto", "Ubuntuの設定に合わせる"), ("light", "明るい"), ("dark", "暗い")):
+            act = theme_menu.addAction(text)
+            act.setCheckable(True)
+            act.setChecked(value == current)
+            act.triggered.connect(lambda _c=False, v=value: self.set_theme(v))
+            group.addAction(act)
+        menu.addSeparator()
+        self.tray_action = menu.addAction("閉じても画面上部のバーに残る（常駐）")
+        self.tray_action.setCheckable(True)
+        self.tray_action.setChecked(self.tray_enabled())
+        self.tray_action.toggled.connect(self.set_tray_enabled)
+        self.autostart_action = menu.addAction("ログインしたら、バーに常駐して起動する")
+        self.autostart_action.setCheckable(True)
+        self.autostart_action.setChecked(AUTOSTART_FILE.exists())
+        self.autostart_action.toggled.connect(self.set_autostart)
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            for act in (self.tray_action, self.autostart_action):
+                act.setEnabled(False)
+                act.setText(act.text() + "（このデスクトップでは使えません）")
+        return menu
+
+    def set_theme(self, value):
+        self.settings.setValue("view/theme", value)
+        QMessageBox.information(self, APP_NAME, "配色は、次にくみ窓を起動したときから変わります。")
+
+    def tray_enabled(self):
+        return self.settings.value("tray/enabled", "true") == "true"
+
+    def set_tray_enabled(self, on):
+        self.settings.setValue("tray/enabled", "true" if on else "false")
+        if self.tray:
+            self.tray.setVisible(on)
+
+    def set_autostart(self, on):
+        try:
+            if on:
+                AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+                AUTOSTART_FILE.write_text(
+                    "[Desktop Entry]\nType=Application\nName=くみ窓\n"
+                    "Comment=CPU温度をバーに表示します\nExec=kumimado --tray\nIcon=kumimado\n"
+                    "Terminal=false\nX-GNOME-Autostart-enabled=true\n", encoding="utf-8")
+                if not self.tray_action.isChecked():
+                    self.tray_action.setChecked(True)
+            elif AUTOSTART_FILE.exists():
+                AUTOSTART_FILE.unlink()
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"設定できませんでした。\n{exc}")
+
+    # ---------- バーのアイコン ----------
+
+    def cpu_temp(self):
+        """センサーの中から、CPUの温度を1つ選んで返す"""
+        temps = [s for s in self.sensor_tab.latest if s["kind"] == "temp" and not s.get("detail")]
+        for test in (lambda s: s["group"].startswith("CPU") and "Tctl" in s.get("orig_label", ""),
+                     lambda s: s["group"].startswith("CPU") and s.get("orig_label", "").startswith("CPU"),
+                     lambda s: s["group"].startswith("CPU"),
+                     lambda s: s.get("orig_label", "").startswith("CPU温度")):
+            for s in temps:
+                if test(s):
+                    return s["value"]
+        return None
+
+    def update_tray(self):
+        total, idle = sysinfo.cpu_usage_sample()
+        last_total, last_idle = self._cpu_stat
+        self._cpu_stat = (total, idle)
+        if total > last_total:
+            self._cpu_usage = round(100 * (1 - (idle - last_idle) / (total - last_total)))
+        if not (self.tray and self.tray.isVisible()):
+            return
+        temp = self.cpu_temp()
+        self.tray.setIcon(temp_icon(temp))
+        mem = sysinfo.memory_info()
+        lines = [APP_NAME,
+                 f"CPU {temp:.0f} ℃　使用率 {self._cpu_usage}%" if temp is not None
+                 else f"CPU使用率 {self._cpu_usage}%",
+                 f"メモリ {mem['used'] / 1024 / 1024:.1f} / {mem['total'] / 1024 / 1024:.1f} GB"]
+        self.tray.setToolTip("\n".join(lines))
+
+    def on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            if self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self.show_window()
+
+    def show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_app(self):
+        self.quitting = True
+        self.close()
+        QApplication.quit()
+
+    def save_window_state(self):
+        self.settings.setValue("window/geometry", self.saveGeometry())
+        self.settings.setValue("window/tab", self.tabs.currentIndex())
 
     def closeEvent(self, event):
+        self.save_window_state()
+        if not self.quitting and self.tray and self.tray.isVisible():
+            # バーに残る：窓だけ隠して、温度の見張りと記録は続ける
+            event.ignore()
+            self.hide()
+            if self.settings.value("tray/told", "false") != "true":
+                self.settings.setValue("tray/told", "true")
+                self.tray.showMessage(APP_NAME, "くみ窓は画面上部のバーに残っています。"
+                                      "終わるときは、バーのアイコンから「くみ窓を終了する」を選んでください。",
+                                      QSystemTrayIcon.Information, 8000)
+            return
         self.sensor_tab.close_log()  # 記録中ならファイルをきちんと閉じる
+        self.bench_tab.stop()
+        if self.tray:
+            self.tray.hide()
         super().closeEvent(event)
+        QApplication.quit()
 
     def read_admin(self):
         for b in (self.memory_tab.slot_button, self.storage_tab.health_button):
@@ -1501,8 +2089,11 @@ class MainWindow(QWidget):
         QMessageBox.information(self, APP_NAME, f"保存しました。\n{path}{note}")
 
     def refresh(self):
-        # センサーは最低・最高・グラフのために、いつも記録しておく
+        # センサーは最低・最高・グラフ・通知・記録のために、いつも読んでおく
         self.sensor_tab.sample()
+        self.update_tray()
+        if not self.isVisible():
+            return  # 窓を隠しているときは、画面の更新はしない
         # 画面の更新は見ているタブだけにして、無駄にCPUを使わない
         current = self.tabs.currentWidget()
         if hasattr(current, "refresh"):
@@ -1532,9 +2123,12 @@ def main():
     font.setFamilies(["Noto Sans CJK JP", "Noto Sans JP", "IPAGothic", "sans-serif"])
     font.setPointSize(10)
     app.setFont(font)
-    app.setStyleSheet(STYLE)
-    window = MainWindow()
-    window.show()
+    settings = QSettings("kumimado", "kumimado")
+    apply_theme(app, settings.value("view/theme", "auto"))
+    app.setQuitOnLastWindowClosed(False)  # バーに残れるように（終了は MainWindow が決める）
+    window = MainWindow(start_hidden="--tray" in sys.argv)
+    if not window.start_hidden:
+        window.show()
     sys.exit(app.exec())
 
 
