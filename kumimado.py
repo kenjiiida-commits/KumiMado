@@ -18,22 +18,26 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPointF, QProcess, QRectF, QSettings, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QActionGroup, QBrush, QColor, QDesktopServices, QFont, QIcon, QPalette, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QObject, QPoint, QPointF, QProcess, QRectF, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QActionGroup, QBrush, QColor, QDesktopServices, QFont, QIcon, QPalette, QPainter, QImage, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QInputDialog, QMenu, QMessageBox, QSpinBox, QSystemTrayIcon, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
+    QApplication, QDialog, QFileDialog, QListWidget, QListWidgetItem, QScrollArea, QStackedWidget, QInputDialog, QMenu, QMessageBox, QSpinBox, QSystemTrayIcon, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
     QAbstractItemView, QLabel, QLineEdit, QProgressBar, QPushButton, QTableWidget,
     QTableWidgetItem, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import admin
+import card
+import checkup
 import devices
+import display
+import history
 import parts
 import report
 import sysinfo
 
 APP_NAME = "くみ窓"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 LABEL_WIDTH = 160
 
 # ------------------------------------------------------------
@@ -1811,6 +1815,342 @@ class BenchTab(QWidget):
 # ------------------------------------------------------------
 
 # ------------------------------------------------------------
+# 左側の縦一列のタブ（項目が多くても全部見えるように）
+# ------------------------------------------------------------
+
+class SideTabs(QWidget):
+    """QTabWidget と同じ使い方ができる、左に項目が並ぶタブ"""
+    currentChanged = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.list = QListWidget()
+        self.list.setFixedWidth(150)
+        self.list.setSpacing(1)
+        self.list.setStyleSheet(
+            f"QListWidget {{ border: 1px solid {C['border']}; border-radius: 6px; padding: 4px; }}"
+            f"QListWidget::item {{ padding: 7px 8px; border-radius: 4px; }}"
+            f"QListWidget::item:selected {{ background: {C['accent']}; color: white; }}")
+        self.stack = QStackedWidget()
+        layout.addWidget(self.list)
+        layout.addWidget(self.stack, 1)
+        self.list.currentRowChanged.connect(self._changed)
+
+    def _changed(self, row):
+        if row >= 0:
+            self.stack.setCurrentIndex(row)
+            self.currentChanged.emit(row)
+
+    def addTab(self, widget, text):
+        self.stack.addWidget(widget)
+        self.list.addItem(QListWidgetItem(text))
+        if self.list.currentRow() < 0:
+            self.list.setCurrentRow(0)
+
+    def count(self):
+        return self.stack.count()
+
+    def widget(self, index):
+        return self.stack.widget(index)
+
+    def currentWidget(self):
+        return self.stack.currentWidget()
+
+    def currentIndex(self):
+        return self.list.currentRow()
+
+    def setCurrentIndex(self, index):
+        self.list.setCurrentRow(index)
+
+    def setCurrentWidget(self, widget):
+        self.setCurrentIndex(self.stack.indexOf(widget))
+
+
+# ------------------------------------------------------------
+# 健康診断 タブ
+# ------------------------------------------------------------
+
+_LEVEL_STYLE = {
+    "ok": ("green", "●"), "hint": ("line", "◆"), "warn": ("orange", "▲"),
+    "bad": ("red", "■"), "unknown": ("muted", "－"),
+}
+
+
+class CheckupTab(QWidget):
+    def __init__(self, get_context, ask_admin):
+        super().__init__()
+        self.get_context = get_context    # (センサー, 最高値, 管理者の結果, 画面) を返す関数
+        layout = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        self.summary = QLabel("「診断する」を押すと、パソコンの状態をまとめて調べます。")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        top.addWidget(self.summary, 1)
+        run_button = QPushButton("診断する")
+        run_button.clicked.connect(self.run)
+        top.addWidget(run_button)
+        self.admin_button = QPushButton("パスワードを入れて詳しく診断")
+        self.admin_button.setToolTip("SSDの寿命やメモリの挿し方まで調べます（読むだけで、何も変更しません）")
+        self.admin_button.clicked.connect(ask_admin)
+        top.addWidget(self.admin_button)
+        layout.addLayout(top)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.addStretch(1)
+        self.scroll.setWidget(self.body)
+        layout.addWidget(self.scroll, 1)
+        layout.addWidget(note_label(
+            "※ 温度の「最高」は、くみ窓を起動してから今までの値です。重い作業のあとに診断すると、より正確になります。"))
+        self.done_once = False
+
+    def refresh(self):
+        # 初めて開いたときに、自動で1回診断する（センサーの値が少したまってから）
+        if not self.done_once:
+            self.run()
+
+    def run(self):
+        sensors, highest, admin_result, monitors = self.get_context()
+        sections = checkup.run_all(sensors, highest, admin_result, monitors)
+        # 結果を書く場所を作り直す（前の結果は、setWidget で自動的に消える）
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.addStretch(1)
+        self.scroll.setWidget(self.body)
+        for title, items in sections:
+            group = QGroupBox(title)
+            g_layout = QVBoxLayout(group)
+            g_layout.setSpacing(6)
+            for it in items:
+                g_layout.addWidget(self._row(it))
+            self.body_layout.insertWidget(self.body_layout.count() - 1, group)
+        counts = checkup.summary(sections)
+        parts = []
+        for level in ("bad", "warn", "hint", "ok", "unknown"):
+            if counts[level]:
+                key, mark = _LEVEL_STYLE[level]
+                parts.append(f"<span style='color:{C[key]}'>{mark} {checkup.LEVEL_TEXT[level]} {counts[level]}</span>")
+        verdict = ("<b>すぐに見てほしいところがあります。</b>" if counts["bad"] else
+                   "<b>気をつけたほうがいいところがあります。</b>" if counts["warn"] else
+                   "<b>大きな問題は見つかりませんでした。</b>")
+        self.summary.setText(f"{verdict}　" + "　".join(parts) +
+                             f"<br><span style='color:{C['note']}'>{datetime.now():%Y年%m月%d日 %H:%M} に診断</span>")
+        self.done_once = True
+
+    def _row(self, it):
+        key, mark = _LEVEL_STYLE[it["level"]]
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 0, 0, 0)
+        badge = QLabel(f"{mark} {checkup.LEVEL_TEXT[it['level']]}")
+        badge.setFixedWidth(78)
+        badge.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        badge.setStyleSheet(f"color: {C[key]}; font-weight: bold;")
+        h.addWidget(badge)
+        text = QLabel()
+        text.setWordWrap(True)
+        text.setTextFormat(Qt.RichText)
+        text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        html = f"<b>{it['title']}</b>：{it['result']}"
+        if it["advice"]:
+            html += f"<br><span style='color:{C['note']}'>→ {it['advice']}</span>"
+        text.setText(html)
+        text.setStyleSheet("font-weight: normal;")
+        h.addWidget(text, 1)
+        return row
+
+
+# ------------------------------------------------------------
+# 画面（モニター） タブ
+# ------------------------------------------------------------
+
+class DisplayTab(QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        layout.addWidget(self.scroll, 1)
+        row = QHBoxLayout()
+        row.addWidget(note_label("※ 「最大のリフレッシュレート」と「本来の解像度」は、モニター自身が教えてくれる情報（EDID）です。"), 1)
+        reload_button = QPushButton("読み直す")
+        reload_button.clicked.connect(self.load)
+        row.addWidget(reload_button, 0, Qt.AlignTop)
+        layout.addLayout(row)
+        app = QApplication.instance()
+        app.screenAdded.connect(lambda _s: self.load())
+        app.screenRemoved.connect(lambda _s: self.load())
+        self.monitors = []
+        self.load()
+
+    def load(self):
+        self.monitors = display.monitors(QApplication.screens())
+        primary = QApplication.primaryScreen()
+        body = QWidget()
+        v = QVBoxLayout(body)
+        for screen, m in zip(QApplication.screens(), self.monitors):
+            title = f"画面：{m['name']}" + ("（メイン）" if screen is primary else "")
+            group = InfoGroup(title, [
+                ("maker", "メーカー"), ("connector", "つないでいる端子"), ("gpu", "つないでいるGPU"),
+                ("resolution", "今の解像度"), ("hz", "今のリフレッシュレート"),
+                ("max_hz", "最大のリフレッシュレート"), ("native", "本来の解像度"),
+                ("scale", "拡大率"), ("size", "大きさ"), ("year", "作られた年"),
+            ])
+            group.set("maker", m["maker"])
+            group.set("connector", m["connector"])
+            group.set("gpu", m["gpu"])
+            group.set("resolution", m["resolution"])
+            group.set("hz", f"{m['hz']:.0f} Hz" if m["hz"] else "不明")
+            group.set("max_hz", f"{m['max_hz']} Hz" if m["max_hz"] else "不明")
+            group.set("native", f"{m['native'][0]} × {m['native'][1]}" if m["native"] else "不明")
+            group.set("scale", f"{m['scale'] * 100:.0f} %")
+            group.set("size", m["size"])
+            group.set("year", m["year"])
+            v.addWidget(group)
+            for note in display.advice(m):
+                warn = QLabel("◆ " + note)
+                warn.setWordWrap(True)
+                warn.setStyleSheet(f"color: {C['orange']};")
+                v.addWidget(warn)
+        if not self.monitors:
+            v.addWidget(note_label("画面の情報が読めませんでした。"))
+        v.addStretch(1)
+        self.scroll.setWidget(body)
+
+
+# ------------------------------------------------------------
+# パーツ交換の記録 タブ
+# ------------------------------------------------------------
+
+class HistoryTab(QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.addWidget(note_label(
+            "くみ窓を起動するたびに、パソコンの構成（CPU・マザーボード・BIOS・メモリ・GPU・ストレージ・OS）を記録して、"
+            "前回と違っていたら、ここに残します。"))
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["日時", "変わったこと"])
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        layout.addWidget(self.tree, 1)
+        now_box = QGroupBox("今の構成")
+        now_layout = QVBoxLayout(now_box)
+        self.now = QLabel()
+        self.now.setWordWrap(True)
+        self.now.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.now.setStyleSheet("font-weight: normal;")
+        now_layout.addWidget(self.now)
+        layout.addWidget(now_box)
+        self.fill()
+
+    def fill(self):
+        self.tree.clear()
+        records = history.load()
+        for rec in reversed(records):
+            changes = rec.get("changes") or []
+            top = QTreeWidgetItem(self.tree, [rec.get("date", ""),
+                                              changes[0] if len(changes) == 1 else f"{len(changes)}か所が変わりました"])
+            if len(changes) > 1:
+                for c in changes:
+                    QTreeWidgetItem(top, ["", c])
+        self.tree.expandAll()
+        if records:
+            snap = records[-1]["snapshot"]
+            lines = []
+            for key, value in snap.items():
+                text = "、".join(value) if isinstance(value, list) else value
+                lines.append(f"<b>{key}</b>：{text}")
+            self.now.setText("<br>".join(lines))
+        else:
+            self.now.setText("まだ記録がありません。")
+
+
+# ------------------------------------------------------------
+# スペックカード（画像）
+# ------------------------------------------------------------
+
+class SpecCardDialog(QDialog):
+    def __init__(self, parent, admin_result, bench_latest):
+        super().__init__(parent)
+        self.setWindowTitle("スペックカード ― パソコンの構成を1枚の画像に")
+        self.resize(860, 640)
+        self.admin_result = admin_result
+        self.bench_latest = bench_latest
+        layout = QVBoxLayout(self)
+
+        form = QHBoxLayout()
+        form.addWidget(QLabel("タイトル："))
+        self.title = QLineEdit(QSettings("kumimado", "kumimado").value("card/title", "わたしのパソコン"))
+        self.title.textChanged.connect(self.update_preview)
+        form.addWidget(self.title, 1)
+        self.with_bench = QCheckBox("ベンチマークの結果も入れる")
+        self.with_bench.setEnabled(bool(bench_latest))
+        self.with_bench.setChecked(bool(bench_latest))
+        self.with_bench.toggled.connect(self.update_preview)
+        form.addWidget(self.with_bench)
+        layout.addLayout(form)
+
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setMinimumHeight(450)
+        layout.addWidget(self.preview, 1)
+        hint = "※ 大きさは 1600×900（16:9）です。YouTubeの動画やSNSにそのまま使えます。"
+        if not admin_result:
+            hint += "先に「詳細を読む」でパスワードを入れておくと、メモリの規格と枚数も入ります。"
+        layout.addWidget(note_label(hint))
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        save = QPushButton("画像を保存する")
+        save.clicked.connect(self.save)
+        buttons.addWidget(save)
+        close = QPushButton("閉じる")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        self.image = None
+        self.update_preview()
+
+    def badge_image(self):
+        static = sysinfo.cpu_static()
+        num = lambda text: _re.sub(r"\D", "", text) or "?"
+        badge = CpuBadge(static["name"], num(static["cores"]), num(static["threads"]))
+        img = QImage(badge.size(), QImage.Format_ARGB32)
+        img.fill(Qt.transparent)  # 背景は透明にして、カードの色になじませる
+        painter = QPainter(img)
+        badge.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        painter.end()
+        return img
+
+    def update_preview(self):
+        bench = self.bench_latest if self.with_bench.isChecked() else None
+        rows = card.collect(self.admin_result, bench)
+        self.image = card.render(self.title.text().strip() or "わたしのパソコン", rows,
+                                 self.badge_image(), f"Ver.{APP_VERSION}")
+        pix = QPixmap.fromImage(self.image).scaled(820, 461, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.preview.setPixmap(pix)
+
+    def save(self):
+        QSettings("kumimado", "kumimado").setValue("card/title", self.title.text().strip())
+        pictures = QStandardPaths.writableLocation(QStandardPaths.PicturesLocation) or str(Path.home())
+        default = Path(pictures) / f"くみ窓スペックカード_{datetime.now():%Y%m%d}.png"
+        path, _ = QFileDialog.getSaveFileName(self, "スペックカードの保存先", str(default), "PNG画像 (*.png)")
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        if self.image.save(path, "PNG"):
+            QMessageBox.information(self, APP_NAME, f"保存しました。\n{path}")
+        else:
+            QMessageBox.warning(self, APP_NAME, "保存できませんでした。")
+
+
+# ------------------------------------------------------------
 # 画面上部のバーのアイコン（常駐）
 # ------------------------------------------------------------
 
@@ -1850,10 +2190,13 @@ class MainWindow(QWidget):
         self.settings = QSettings("kumimado", "kumimado")
         self.quitting = False
         self.setWindowTitle(f"{APP_NAME} ― パソコンの中身を見る窓")
-        self.resize(820, 800)
+        self.resize(980, 820)
         layout = QVBoxLayout(self)
 
-        self.tabs = QTabWidget()
+        self.tabs = SideTabs()
+        self.reader = AdminReader()
+        self.checkup_tab = CheckupTab(self.checkup_context, self.read_admin)
+        self.tabs.addTab(self.checkup_tab, "健康診断")
         self.cpu_tab = CpuTab()
         self.board_tab = BoardTab()
         self.memory_tab = MemoryTab()
@@ -1864,18 +2207,23 @@ class MainWindow(QWidget):
         self.storage_tab = StorageTab()
         self.tabs.addTab(self.gpu_tab, "GPU")
         self.tabs.addTab(self.storage_tab, "ストレージ")
+        self.display_tab = DisplayTab()
+        self.tabs.addTab(self.display_tab, "画面")
         self.devices_tab = DevicesTab()
         self.tabs.addTab(self.devices_tab, "接続機器")
         self.sensor_tab = SensorTab()
         self.tabs.addTab(self.sensor_tab, "センサー")
         self.bench_tab = BenchTab(self.cpu_temp)
         self.tabs.addTab(self.bench_tab, "ベンチマーク")
+        # パーツ交換の記録（起動するたびに構成を記録して、変わっていたら知らせる）
+        self.hw_changes, _first = history.record()
+        self.history_tab = HistoryTab()
+        self.tabs.addTab(self.history_tab, "パーツ交換の記録")
         self.parts_tab = PartsTab()
         self.tabs.addTab(self.parts_tab, "パーツ情報")
         layout.addWidget(self.tabs)
 
-        # 管理者権限での読み取り（メモリとストレージで共通・パスワードは1回）
-        self.reader = AdminReader()
+        # 管理者権限での読み取り（メモリ・ストレージ・健康診断で共通・パスワードは1回）
         self.memory_tab.slot_button.clicked.connect(self.read_admin)
         self.storage_tab.health_button.clicked.connect(self.read_admin)
         self.reader.finished.connect(self.admin_done)
@@ -1888,6 +2236,10 @@ class MainWindow(QWidget):
         settings_button = QPushButton("設定")
         settings_button.setMenu(self.build_settings_menu())
         bottom.addWidget(settings_button)
+        card_button = QPushButton("スペックカード")
+        card_button.setToolTip("パソコンの構成を1枚の画像にして保存します（YouTubeやSNS用）")
+        card_button.clicked.connect(self.open_card)
+        bottom.addWidget(card_button)
         export_button = QPushButton("レポートを書き出す")
         export_button.setToolTip("全部のタブの情報をテキストファイルに保存します")
         export_button.clicked.connect(self.export_report)
@@ -1924,6 +2276,24 @@ class MainWindow(QWidget):
         self.timer.timeout.connect(self.refresh)
         self.timer.start(1000)
         self.start_hidden = start_hidden and self.tray is not None and self.tray.isVisible()
+
+    def checkup_context(self):
+        st = self.sensor_tab
+        return st.latest, st.highest, self.reader.result, self.display_tab.monitors
+
+    def open_card(self):
+        bench = self.bench_tab.history[-1] if self.bench_tab.history else None
+        SpecCardDialog(self, self.reader.result, bench).exec()
+
+    def tell_hw_changes(self):
+        """前回起動したときと構成が変わっていたら知らせる"""
+        if not self.hw_changes:
+            return
+        text = "前回からパソコンの構成が変わりました。\n\n" + "\n".join("・" + c for c in self.hw_changes)
+        if self.tray and self.tray.isVisible() and not self.isVisible():
+            self.tray.showMessage(APP_NAME, text, QSystemTrayIcon.Information, 10000)
+        else:
+            QMessageBox.information(self, APP_NAME, text + "\n\n「パーツ交換の記録」に残しました。")
 
     def on_tab_changed(self, index):
         self.settings.setValue("window/tab", index)
@@ -2070,6 +2440,11 @@ class MainWindow(QWidget):
         self.storage_tab.health_button.setText("健康状態を読む（パスワード）")
         self.memory_tab.show_admin(result, error)
         self.storage_tab.show_admin(result, error)
+        if result:
+            changes, _first = history.record(result)  # メモリの内訳も記録に残す
+            self.history_tab.fill()
+            if self.checkup_tab.done_once or self.tabs.currentWidget() is self.checkup_tab:
+                self.checkup_tab.run()
 
     def export_report(self):
         default = Path.home() / f"くみ窓レポート_{datetime.now():%Y%m%d_%H%M}.txt"
@@ -2129,6 +2504,7 @@ def main():
     window = MainWindow(start_hidden="--tray" in sys.argv)
     if not window.start_hidden:
         window.show()
+    QTimer.singleShot(1500, window.tell_hw_changes)
     sys.exit(app.exec())
 
 
