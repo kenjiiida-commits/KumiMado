@@ -10,16 +10,19 @@ from datetime import date
 from pathlib import Path
 
 import admin
+import battery
 import devices
 import display
+import support
 import sysinfo
 
 OK, HINT, WARN, BAD, UNKNOWN = "ok", "hint", "warn", "bad", "unknown"
 LEVEL_TEXT = {OK: "良好", HINT: "ヒント", WARN: "注意", BAD: "要対応", UNKNOWN: "未確認"}
 
 
-def item(level, title, result, advice=""):
-    return {"level": level, "title": title, "result": result, "advice": advice}
+def item(level, title, result, advice="", link=None):
+    """link は (ボタンの文字, URL) — 画面に「開く」ボタンを出したいとき"""
+    return {"level": level, "title": title, "result": result, "advice": advice, "link": link}
 
 
 # ------------------------------------------------------------
@@ -226,11 +229,72 @@ def check_bios():
     built = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
     years = (date.today() - built).days / 365
     text = f"バージョン {board['bios_version']}（{board['bios_date']}、約{years:.1f}年前）"
+    _site, maker = support.vendor_site(board["board_vendor"])
+    link = None if "取得できません" in board["board_vendor"] + board["board_name"] else (
+            f"{maker}のBIOSのページを探す",
+            support.bios_support_url(board["board_vendor"], board["board_name"]))
     if years >= 2:
         return [item(HINT, "BIOSの新しさ", text,
                      "2年以上前のBIOSです。更新すると、安定性や新しいCPUへの対応が良くなることがあります。"
-                     "更新はメーカーのサポートページから行います（失敗すると起動しなくなることがあるので、説明をよく読んでから）。")]
+                     "ただし失敗すると起動しなくなることがあるので、困っていることがなければ急がなくて大丈夫です。"
+                     "更新するときは、メーカーのページの手順をよく読んでから。", link)]
     return [item(OK, "BIOSの新しさ", text)]
+
+
+CPUINFO = Path("/proc/cpuinfo")
+DEV_KVM = Path("/dev/kvm")
+MODULE_DIR = Path("/sys/module")
+
+
+def check_virtualization():
+    """仮想マシン（GNOME Boxes・VirtualBox など）を速く動かす機能が使えるか"""
+    try:
+        info = CPUINFO.read_text()
+    except OSError:
+        return [item(UNKNOWN, "仮想化機能", "CPUの情報が読めませんでした。")]
+    flags = set()
+    for line in info.splitlines():
+        if line.startswith("flags"):
+            flags = set(line.split(":", 1)[1].split())
+            break
+    amd = "AuthenticAMD" in info
+    name = "SVM（AMD-V）" if amd else "VT-x"
+    bios_word = "SVM Mode" if amd else "Intel Virtualization Technology（VT-x）"
+    how = (f"BIOSの設定で「{bios_word}」を Enabled にすると使えるようになります"
+           "（ASUSなら Advanced → CPU Configuration の中にあります）。")
+    has_flag = "svm" in flags or "vmx" in flags
+    if DEV_KVM.exists():
+        return [item(OK, "仮想化機能", f"{name} がオンです。GNOME Boxes や VirtualBox が速く動きます。")]
+    module = MODULE_DIR / ("kvm_amd" if amd else "kvm_intel")
+    if not has_flag:
+        if amd:
+            return [item(HINT, "仮想化機能", f"{name} がオフになっています。仮想マシンが動かないか、とても遅くなります。", how)]
+        return [item(HINT, "仮想化機能", "仮想化機能が見つかりません（オフか、CPUが対応していません）。", how)]
+    if module.exists():
+        return [item(HINT, "仮想化機能", f"{name} はありますが、BIOSで止められているようです。", how)]
+    return [item(HINT, "仮想化機能", f"{name} はありますが、まだ使える状態になっていません。",
+                 "GNOME Boxes を入れると、必要な仕組みも一緒に入ります。")]
+
+
+def check_battery():
+    items = []
+    for b in battery.batteries():
+        label = "バッテリーの劣化具合"
+        h = b["health"]
+        result = f"新品の時の {battery.health_text(h)}"
+        if b["cycles"]:
+            result += f"、充電回数 {b['cycles']}回"
+        if h is None:
+            items.append(item(UNKNOWN, label, "容量が読めませんでした。"))
+        elif h < 60:
+            items.append(item(WARN, label, result,
+                              "バッテリーがかなり弱っています。メーカーで交換できるか確かめてみてください。"))
+        elif h < 80:
+            items.append(item(HINT, label, result,
+                              "少し弱ってきています。いつも満充電にしたままより、80%くらいで止めると長持ちします。"))
+        else:
+            items.append(item(OK, label, result))
+    return items
 
 
 def check_usb():
@@ -266,7 +330,8 @@ def run_all(sensors, highest, admin_result, monitors):
         ("ストレージ", check_disk() + check_ssd_health(admin_result)),
         ("部品のつながり方", check_gpu_drivers() + check_pcie() + check_usb()),
         ("画面", check_monitors(monitors)),
-        ("BIOS", check_bios()),
+        ("バッテリー", check_battery()),
+        ("BIOSと仮想化", check_bios() + check_virtualization()),
     ]
     return [(title, items) for title, items in sections if items]
 

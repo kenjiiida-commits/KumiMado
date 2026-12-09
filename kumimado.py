@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QProcess, QRectF, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QActionGroup, QBrush, QColor, QDesktopServices, QFont, QIcon, QPalette, QPainter, QImage, QPainterPath, QPen, QPixmap, QRegion
+from PySide6.QtGui import QActionGroup, QBrush, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPalette, QPainter, QImage, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QListWidget, QListWidgetItem, QScrollArea, QStackedWidget, QInputDialog, QMenu, QMessageBox, QSpinBox, QSystemTrayIcon, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
     QAbstractItemView, QLabel, QLineEdit, QProgressBar, QPushButton, QTableWidget,
@@ -27,17 +27,19 @@ from PySide6.QtWidgets import (
 )
 
 import admin
+import battery
 import card
 import checkup
 import devices
 import display
 import history
 import parts
+import support
 import report
 import sysinfo
 
 APP_NAME = "くみ窓"
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 LABEL_WIDTH = 160
 
 # ------------------------------------------------------------
@@ -378,7 +380,30 @@ class BoardTab(QWidget):
         note.setWordWrap(True)
         note.setStyleSheet(f"color: {C['note']};")
         layout.addWidget(note)
+
+        # BIOS更新の案内（メーカーのページを開くだけ。くみ窓が勝手に更新することはない）
+        vendor, model = info["board_vendor"], info["board_name"]
+        if info["product_name"] and "未設定" not in info["product_name"] and "To Be Filled" not in info["product_name"]:
+            if not model or "未設定" in model:
+                vendor, model = info["sys_vendor"], info["product_name"]
+        _site, maker = support.vendor_site(vendor)
+        unknown = not vendor or not model or "取得できません" in vendor + model
+        bios_row = QHBoxLayout()
+        bios_button = QPushButton(f"{maker}のBIOSのページを探す")
+        bios_button.setToolTip("ブラウザで、このマザーボード（パソコン）のBIOSのページを探します")
+        bios_button.clicked.connect(lambda: self.open_bios_page(vendor, model))
+        bios_row.addWidget(bios_button)
+        bios_row.addStretch(1)
+        if not unknown:
+            layout.addLayout(bios_row)
         layout.addStretch(1)
+
+    def open_bios_page(self, vendor, model):
+        answer = QMessageBox.question(
+            self, "BIOSの更新について",
+            support.BIOS_CAUTION + "\n\nブラウザでBIOSのページを探しますか？")
+        if answer == QMessageBox.Yes:
+            QDesktopServices.openUrl(QUrl(support.bios_support_url(vendor, model)))
 
 
 # ------------------------------------------------------------
@@ -1896,7 +1921,13 @@ class CheckupTab(QWidget):
         self.admin_button.setToolTip("SSDの寿命やメモリの挿し方まで調べます（読むだけで、何も変更しません）")
         self.admin_button.clicked.connect(ask_admin)
         top.addWidget(self.admin_button)
+        self.consult_button = QPushButton("たずね窓に相談する")
+        self.consult_button.setToolTip("診断の結果を、たずね窓のAIに見せて、直し方を聞きます")
+        self.consult_button.setEnabled(False)
+        self.consult_button.clicked.connect(self.consult)
+        top.addWidget(self.consult_button)
         layout.addLayout(top)
+        self.sections = []
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -1917,6 +1948,9 @@ class CheckupTab(QWidget):
     def run(self):
         sensors, highest, admin_result, monitors = self.get_context()
         sections = checkup.run_all(sensors, highest, admin_result, monitors)
+        self.sections = sections
+        self.admin_result = admin_result
+        self.consult_button.setEnabled(True)
         # 結果を書く場所を作り直す（前の結果は、setWidget で自動的に消える）
         self.body = QWidget()
         self.body_layout = QVBoxLayout(self.body)
@@ -1962,7 +1996,97 @@ class CheckupTab(QWidget):
         text.setText(html)
         text.setStyleSheet("font-weight: normal;")
         h.addWidget(text, 1)
+        if it.get("link"):
+            label, url = it["link"]
+            b = QPushButton(label)
+            b.clicked.connect(lambda _=False, u=url: self.open_link(u))
+            h.addWidget(b, 0, Qt.AlignTop)
         return row
+
+    def open_link(self, url):
+        if "BIOS" in url or "bios" in url.lower():
+            answer = QMessageBox.question(self, "BIOSの更新について",
+                                          support.BIOS_CAUTION + "\n\nブラウザでBIOSのページを探しますか？")
+            if answer != QMessageBox.Yes:
+                return
+        QDesktopServices.openUrl(QUrl(url))
+
+    def consult(self):
+        """診断の結果を文章にして、たずね窓に渡す"""
+        rows = card.collect(self.admin_result)
+        summary_lines, last = [], ""
+        for label, value in rows:
+            last = label or last
+            summary_lines.append(f"{last}：{value}")
+        text = support.consult_text(self.sections, checkup.LEVEL_TEXT, summary_lines)
+        path = support.write_consult(text)
+        QGuiApplication.clipboard().setText(text)
+        command = support.tazunemado_command()
+        if not command:
+            QMessageBox.information(
+                self, APP_NAME,
+                "たずね窓が見つかりませんでした。\n\n"
+                "診断の結果はコピーしてあるので、ほかのAIに貼り付けて相談することもできます。\n"
+                "たずね窓は https://github.com/kenjiiida-commits/TazuneMado から入れられます。")
+            return
+        QProcess.startDetached(command, ["--consult", str(path)])
+        QMessageBox.information(
+            self, APP_NAME,
+            "たずね窓を開きました。\n\n"
+            "診断の結果はコピーしてあります。たずね窓の入力欄に入っていなければ、"
+            "Ctrl+V で貼り付けて送ってください。")
+
+
+# ------------------------------------------------------------
+# バッテリー タブ（ノートPCのときだけ出る）
+# ------------------------------------------------------------
+
+class BatteryTab(QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        self.groups = []
+        for b in battery.batteries():
+            group = InfoGroup(f"バッテリー（{b['name']}）", [
+                ("percent", "今の残り"), ("status", "状態"), ("time", "時間の目安"),
+                ("health", "新品の時と比べた容量"), ("capacity", "満充電の容量"),
+                ("cycles", "充電回数"), ("maker", "メーカー"), ("model", "型番"), ("tech", "種類"),
+            ])
+            bar = usage_bar()
+            layout.addWidget(group)
+            layout.addWidget(bar)
+            self.groups.append((b["name"], group, bar))
+        layout.addWidget(note_label(
+            "※ 「新品の時と比べた容量」が80%を下回ると、持ちが悪くなったと感じやすくなります。"
+            "いつも電源につないで使うなら、満充電を80%くらいで止める設定（メーカーによってあります）にすると長持ちします。"))
+        layout.addStretch(1)
+        self.count = 0
+        self.update_values()
+
+    def refresh(self):
+        self.count += 1
+        if self.count % 5 == 0:  # 5秒ごとで十分
+            self.update_values()
+
+    def update_values(self):
+        data = {b["name"]: b for b in battery.batteries()}
+        for name, group, bar in self.groups:
+            b = data.get(name)
+            if not b:
+                continue
+            group.set("percent", f"{b['percent']} %" if b["percent"] is not None else "不明")
+            bar.setValue(b["percent"] or 0)
+            group.set("status", b["status"])
+            group.set("time", battery.time_text(b))
+            group.set("health", battery.health_text(b["health"]))
+            if b["full"] and b["design"]:
+                group.set("capacity", f"{b['full']:.1f} {b['unit']}（新品の時 {b['design']:.1f} {b['unit']}）")
+            else:
+                group.set("capacity", "不明")
+            group.set("cycles", f"{b['cycles']} 回" if b["cycles"] else "不明")
+            group.set("maker", b["maker"] or "不明")
+            group.set("model", b["model"] or "不明")
+            group.set("tech", b["tech"] or "不明")
 
 
 # ------------------------------------------------------------
@@ -2209,6 +2333,9 @@ class MainWindow(QWidget):
         self.tabs.addTab(self.storage_tab, "ストレージ")
         self.display_tab = DisplayTab()
         self.tabs.addTab(self.display_tab, "画面")
+        if battery.batteries():
+            self.battery_tab = BatteryTab()
+            self.tabs.addTab(self.battery_tab, "バッテリー")
         self.devices_tab = DevicesTab()
         self.tabs.addTab(self.devices_tab, "接続機器")
         self.sensor_tab = SensorTab()

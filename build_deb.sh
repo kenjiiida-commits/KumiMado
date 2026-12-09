@@ -16,7 +16,7 @@ mkdir -p "$BUILD/DEBIAN" "$LIB" "$BUILD/usr/bin" \
          "$BUILD/usr/share/doc/$NAME"
 
 # 本体
-install -m 644 kumimado.py sysinfo.py parts.py admin.py report.py devices.py bench.py checkup.py display.py history.py card.py cpus.json "$LIB/"
+install -m 644 kumimado.py sysinfo.py parts.py admin.py report.py devices.py bench.py checkup.py display.py history.py card.py battery.py support.py cpus.json "$LIB/"
 install -m 755 kumimado_helper.py "$LIB/"
 
 # 起動用のコマンド
